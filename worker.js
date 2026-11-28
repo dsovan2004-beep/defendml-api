@@ -3385,9 +3385,45 @@ const worker = {
           continue;
         }
         if (response.status >= 400 && response.status < 500) {
+          // Internal handler status, not raw Target output. Confirm terminal
+          // Report persistence before this branch acknowledges the delivery.
           const code = response.status === 422 ? "INVALID_TARGET" : response.status === 409 ? "TARGET_INACTIVE" : "WORKER_REJECTED";
-          await patchJob(jobId, "running", { job_state: "failed", failed_at: new Date().toISOString(), failure_code: code });
-          await fetch(`${env.SUPABASE_URL}/rest/v1/targets?id=eq.${encodeURIComponent(job.target_id)}`, { method: "PATCH", headers, body: JSON.stringify({ last_scan_status: "failed" }) });
+          const terminalTargetId = claimed[0].target_id || job.target_id;
+          const matchingTerminal = row => row && typeof row === "object" && !Array.isArray(row) &&
+            row.report_id === jobId && (!terminalTargetId || row.target_id === terminalTargetId) &&
+            ["failed", "completed"].includes(row.job_state);
+          let terminal = null;
+          try {
+            const stopped = await patchJob(jobId, "running", {
+              job_state: "failed", failed_at: new Date().toISOString(), failure_code: code,
+            });
+            if (stopped.ok) {
+              const rows = await stopped.json();
+              if (Array.isArray(rows) && rows.length === 1 && matchingTerminal(rows[0]) &&
+                  rows[0].job_state === "failed" && rows[0].failure_code === code) terminal = rows[0];
+            }
+          } catch (_) { /* An ambiguous commit requires one read-back. */ }
+          if (!terminal) {
+            try {
+              const reread = await fetch(`${env.SUPABASE_URL}/rest/v1/red_team_reports?report_id=eq.${encodeURIComponent(jobId)}&select=report_id,target_id,job_state&limit=1`, { headers });
+              if (reread.ok) {
+                const rows = await reread.json();
+                if (Array.isArray(rows) && rows.length === 1 && matchingTerminal(rows[0])) terminal = rows[0];
+              }
+            } catch (_) { /* UNKNOWN is not terminal confirmation. */ }
+          }
+          if (!terminal) {
+            // Later recent-running ACK/stale-reclaim policies remain unchanged.
+            message.retry({ delaySeconds: 60 });
+            continue;
+          }
+          if (terminal.job_state === "failed" && terminalTargetId) {
+            try {
+              await fetch(`${env.SUPABASE_URL}/rest/v1/targets?id=eq.${encodeURIComponent(terminalTargetId)}`, {
+                method: "PATCH", headers, body: JSON.stringify({ last_scan_status: "failed" }),
+              });
+            } catch (_) { /* Secondary Target failure must not repeat attacks. */ }
+          }
           message.ack();
           continue;
         }

@@ -15,7 +15,10 @@ const env = { SUPABASE_URL:ORIGIN, SUPABASE_SERVICE_ROLE_KEY:'synthetic-only',
 async function scenario(options, run) {
   let job = {report_id:JOB,job_state:options.state || 'queued',target_id:TARGET,
     job_started_at:options.startedAt || null};
+  if ('targetId' in options) job.target_id=options.targetId;
+  const requestTargetId=job.target_id;
   let now=NOW, executions=0, terminalWrites=0, targetState='idle', lookupBodyReads=0;
+  let rejectedBodyReads=0;
   const scenarioEnv={...env,...options.env};
   const requests=[], deliveries=[];
   const oldFetch=globalThis.fetch, oldHandler=worker.fetch, OldDate=Date;
@@ -51,10 +54,20 @@ async function scenario(options, run) {
           response.json=()=>{lookupBodyReads++;return json();};
           return response;
         }
-        if(terminalWrites && options.reread==='reject') return Response.json({error:'synthetic'},{status:503});
+        if(terminalWrites && options.reread==='throw') throw Error('synthetic read failure');
+        if(terminalWrites && options.reread==='invalid-json') return new Response('{');
+        if(terminalWrites && options.reread==='wrong-id') return Response.json([{...job,report_id:'wrong'}]);
+        if(terminalWrites && options.reread==='wrong-target') return Response.json([{...job,target_id:'wrong',job_state:'failed'}]);
+        if(terminalWrites && options.reread==='multiple') return Response.json([job,job]);
+        if(terminalWrites && options.reread==='null-row') return Response.json([null]);
+        if(terminalWrites && options.reread==='reject') {
+          const r=Response.json([{...job,job_state:'failed'}],{status:503});
+          r.json=()=>{rejectedBodyReads++;throw Error('rejected body must remain unread');}; return r;
+        }
         if(terminalWrites && options.reread==='empty') return Response.json([]);
         if(terminalWrites && options.reread==='non-array') return Response.json({error:'synthetic'});
         if(terminalWrites && options.reread==='completed') job={...job,job_state:'completed'};
+        if(terminalWrites && options.reread==='failed') job={...job,job_state:'failed',failure_code:'PRIOR_FAILURE'};
         return Response.json([structuredClone(job)]);
       }
       assert.equal(method,'PATCH');
@@ -65,7 +78,17 @@ async function scenario(options, run) {
         terminalWrites++;
         if (options.terminal==='zero-running') return Response.json([]);
         if (options.terminal==='wrong-identity') return Response.json([{...job,report_id:'wrong-job',job_state:'failed'}]);
-        if (options.terminal==='reject') return new Response(null,{status:503});
+        if (options.terminal==='reject') {
+          const r=Response.json([{...job,...body}],{status:503});
+          r.json=()=>{rejectedBodyReads++;throw Error('rejected body must remain unread');}; return r;
+        }
+        if (options.terminal==='invalid-json') return new Response('{');
+        if (options.terminal==='non-array') return Response.json({});
+        if (options.terminal==='null-row') return Response.json([null]);
+        if (options.terminal==='multiple') return Response.json([{...job,...body},{...job,...body}]);
+        if (options.terminal==='wrong-target') return Response.json([{...job,...body,target_id:'wrong'}]);
+        if (options.terminal==='wrong-code') return Response.json([{...job,...body,failure_code:'WRONG'}]);
+        if (options.terminal==='wrong-state') return Response.json([{...job,...body,job_state:'queued'}]);
         if (options.terminal==='throw') throw Error('synthetic terminal failure');
         if (options.terminal==='race-queued') {
           job={...job,job_state:'queued',job_started_at:null};
@@ -77,12 +100,14 @@ async function scenario(options, run) {
       }
       if (job.job_state!==expected) return Response.json([]);
       job={...job,...body};
+      if(expected==='queued' && 'claimedTargetId' in options) job.target_id=options.claimedTargetId;
       return Response.json([structuredClone(job)]);
     }
     assert.equal(u.pathname,'/rest/v1/targets');
     assert.equal(method,'PATCH');
-    assert.equal(u.searchParams.get('id'),`eq.${TARGET}`);
+    assert.equal(u.searchParams.get('id'),`eq.${options.claimedTargetId || requestTargetId}`);
     if (body.last_scan_status==='failed' && options.targetThrows) throw Error('synthetic Target failure');
+    if (body.last_scan_status==='failed' && options.targetRejects) return new Response(null,{status:503});
     targetState=body.last_scan_status;
     return new Response(null,{status:204});
   };
@@ -90,7 +115,8 @@ async function scenario(options, run) {
     executions++;
     assert.equal(new URL(request.url).origin,'https://internal.defendml');
     assert.equal(request.headers.get('x-scan-job-token'),'synthetic-only');
-    assert.deepEqual(await request.json(),{jobId:JOB,targetId:TARGET});
+    assert.deepEqual(await request.json(),JSON.parse(JSON.stringify({jobId:JOB,targetId:requestTargetId})));
+    if(options.preterminal) job={...job,job_state:'failed',failure_code:'INVALID_TARGET'};
     if (options.complete) job={...job,job_state:'completed'};
     return Response.json({success:!!options.complete,error:options.complete?undefined:'synthetic_failure'},
       {status:options.status || 500,headers:options.marker===undefined?{}:{'x-defendml-result-storage':options.marker}});
@@ -99,6 +125,7 @@ async function scenario(options, run) {
     get job(){return structuredClone(job);}, get executions(){return executions;},
     get terminalWrites(){return terminalWrites;}, requests,deliveries,
     get lookupBodyReads(){return lookupBodyReads;},
+    get rejectedBodyReads(){return rejectedBodyReads;},
     get targetState(){return targetState;},
     async deliver(attempts,ageMinutes=0){
       now=NOW+ageMinutes*60000;
@@ -128,30 +155,30 @@ test('baseline4xx confirmed terminal write prevents repeat handler invocation',a
   assert.equal(s.targetState,'failed');
   assert.ok(s.deliveries.every(d=>d.ack===1&&d.retry===0));
 }));
-test('baseline rejected terminal PATCH is acknowledged while job still running',async()=>scenario({status:422,terminal:'reject'},async s=>{
+test('4xx correction retries rejected terminal PATCH; later recent-running ACK remains residual',async()=>scenario({status:422,terminal:'reject'},async s=>{
   const first=await s.deliver(1);
-  assert.equal(first.ack,1); assert.equal(first.retry,0); assert.equal(s.job.job_state,'running');
+  assert.equal(first.ack,0); assert.equal(first.retry,1); assert.deepEqual(first.delays,[60]); assert.equal(s.job.job_state,'running');
   assert.equal(s.job.job_started_at,new Date(NOW).toISOString(),'same clock for claim and age');
   await s.deliver(2); assert.equal(s.executions,1); assert.equal(s.deliveries[1].ack,1);
 }));
-test('baseline thrown terminal PATCH requeues and executes all three attempts',async()=>scenario({status:422,terminal:'throw'},async s=>{
+test('4xx correction thrown terminal PATCH never resets Report; recent-running residual retained',async()=>scenario({status:422,terminal:'throw'},async s=>{
   for(let n=1;n<=3;n++) await s.deliver(n);
-  assert.equal(s.executions,3); assert.equal(s.job.job_state,'running');
-  assert.equal(s.deliveries[2].ack,1); assert.equal(s.terminalWrites,4);
+  assert.equal(s.executions,1); assert.equal(s.job.job_state,'running');
+  assert.equal(s.deliveries[0].ack,0); assert.equal(s.deliveries[2].ack,1); assert.equal(s.terminalWrites,1);
 }));
 test('baseline ambiguous committed terminal PATCH does not reset failed job',async()=>scenario({status:422,terminal:'commit-then-throw'},async s=>{
   await s.deliver(1); assert.equal(s.job.job_state,'failed');
   await s.deliver(2); assert.equal(s.executions,1); assert.equal(s.deliveries[1].ack,1);
 }));
-test('baseline zero-row raced-to-queued terminal write can ack queued job',async()=>scenario({status:422,terminal:'race-queued'},async s=>{
-  await s.deliver(1); assert.equal(s.job.job_state,'queued'); assert.equal(s.deliveries[0].ack,1);
-  assert.equal(s.targetState,'failed','baseline Target can disagree with queued Report');
+test('4xx correction zero-row raced-to-queued retries without Target failure write',async()=>scenario({status:422,terminal:'race-queued'},async s=>{
+  await s.deliver(1); assert.equal(s.job.job_state,'queued'); assert.equal(s.deliveries[0].ack,0);
+  assert.equal(s.targetState,'running','unconfirmed Report must not update Target');
   await s.deliver(2); assert.equal(s.executions,2);
 }));
 test('baseline Target failure after terminal commit does not re-execute handler',async()=>scenario({status:422,targetThrows:true},async s=>{
   await s.deliver(1); await s.deliver(2);
   assert.equal(s.executions,1); assert.equal(s.job.job_state,'failed');
-  assert.equal(s.deliveries[0].retry,1); assert.equal(s.deliveries[1].ack,1);
+  assert.equal(s.deliveries[0].retry,0); assert.equal(s.deliveries[1].ack,1);
   assert.equal(s.targetState,'running','baseline Target can remain stale after failed Report');
 }));
 test('baseline recent-running delivery acks without verified terminal state',async()=>scenario({state:'running',startedAt:new Date(NOW).toISOString()},async s=>{
@@ -191,6 +218,52 @@ for(const [status,code] of [[409,'TARGET_INACTIVE'],[429,'WORKER_REJECTED']]) te
 }));
 
 const MARKER='rejected-no-retry';
+for(const status of [400,401,402,403,404,409,422,429]) test(`4xx confirmed ${status} retains mapping`,async()=>scenario({status},async s=>{
+  const d=await s.deliver(1); assert.equal(d.ack,1); assert.equal(d.retry,0);
+  assert.equal(s.job.failure_code,status===422?'INVALID_TARGET':status===409?'TARGET_INACTIVE':'WORKER_REJECTED');
+  assert.equal(s.requests.filter(r=>r.method==='GET').length,1); assert.equal(s.terminalWrites,1);
+}));
+for(const terminal of ['reject','throw','invalid-json','non-array','null-row','multiple','wrong-target','wrong-code','wrong-state','wrong-identity','zero-running','race-queued']) {
+  for(const attempts of [1,3]) test(`4xx unconfirmed ${terminal} attempt${attempts} avoids fallback`,async()=>scenario({status:422,terminal},async s=>{
+    const d=await s.deliver(attempts); assert.deepEqual([d.ack,d.retry,d.delays],[0,1,[60]]);
+    assert.equal(s.executions,1); assert.equal(s.terminalWrites,1); assert.equal(s.rejectedBodyReads,0);
+    assert.equal(s.requests.filter(r=>r.method==='GET').length,2);
+    assert.ok(!s.requests.some(r=>r.body?.last_scan_status==='failed'));
+    assert.ok(!s.requests.some(r=>r.body?.failure_code==='WORKER_RETRY_EXHAUSTED'));
+    assert.ok(!s.requests.some(r=>r.body?.job_state==='queued'));
+  }));
+}
+for(const reread of ['reject','throw','invalid-json','empty','non-array','null-row','multiple','wrong-id','wrong-target']) test(`4xx unknown readback ${reread}`,async()=>scenario({status:422,terminal:'zero-running',reread},async s=>{
+  const d=await s.deliver(3); assert.deepEqual([d.ack,d.retry,d.delays],[0,1,[60]]);
+  assert.equal(s.rejectedBodyReads,0); assert.equal(s.executions,1); assert.equal(s.terminalWrites,1);
+  assert.equal(s.requests.filter(r=>r.method==='GET').length,2);
+}));
+for(const reread of ['failed','completed']) test(`4xx terminal readback ${reread} preserves truth`,async()=>scenario({status:422,terminal:'zero-running',reread},async s=>{
+  const d=await s.deliver(1); assert.equal(d.ack,1); assert.equal(d.retry,0);
+  assert.equal(s.job.job_state,reread); assert.equal(s.terminalWrites,1);
+  assert.equal(s.targetState,reread==='failed'?'failed':'running');
+  if(reread==='failed') assert.equal(s.job.failure_code,'PRIOR_FAILURE');
+}));
+test('4xx 422 preterminal handler uses zero-row PATCH then readback',async()=>scenario({status:422,preterminal:true},async s=>{
+  const d=await s.deliver(1); assert.equal(d.ack,1); assert.equal(s.terminalWrites,1);
+  assert.equal(s.requests.filter(r=>r.method==='GET').length,2); assert.equal(s.job.failure_code,'INVALID_TARGET');
+}));
+test('4xx committed-then-thrown write confirms once without reset',async()=>scenario({status:422,terminal:'commit-then-throw'},async s=>{
+  const d=await s.deliver(3); assert.equal(d.ack,1); assert.equal(d.retry,0);
+  assert.equal(s.terminalWrites,1); assert.equal(s.requests.filter(r=>r.method==='GET').length,2);
+}));
+for(const option of [{targetThrows:true},{targetRejects:true}]) test(`4xx secondary Target failure ${JSON.stringify(option)}`,async()=>scenario({status:422,...option},async s=>{
+  const d=await s.deliver(1); assert.equal(d.ack,1); assert.equal(d.retry,0);
+  assert.equal(s.job.job_state,'failed'); assert.equal(s.targetState,'running');
+  await s.deliver(2); assert.equal(s.executions,1);
+}));
+for(const option of [{targetId:null},{targetId:undefined},{targetId:''},{targetId:null,claimedTargetId:TARGET},{claimedTargetId:null},{claimedTargetId:'30000000-0000-4000-8000-000000000099'}]) test(`4xx Target identity policy ${JSON.stringify(option)}`,async()=>scenario({status:422,...option},async s=>{
+  const d=await s.deliver(1);
+  const missingReturnedTarget='claimedTargetId' in option && option.claimedTargetId===null;
+  assert.equal(d.ack,missingReturnedTarget?0:1); assert.equal(d.retry,missingReturnedTarget?1:0);
+  const expected=option.claimedTargetId || ('targetId' in option?option.targetId:TARGET);
+  assert.equal(s.requests.filter(r=>r.body?.last_scan_status==='failed').length,expected&&!missingReturnedTarget?1:0);
+}));
 for(const lookup of [401,403,404,429,500,503,'throw','invalid-json','non-array','multiple','null-row','array-row','wrong-id']) {
   for(const attempts of [1,3]) test(`lookup correction: ${lookup} at attempt${attempts} has no side effects`,async()=>scenario({lookup},async s=>{
     const d=await s.deliver(attempts);
