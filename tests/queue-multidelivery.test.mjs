@@ -30,11 +30,16 @@ async function scenario(options, run) {
   globalThis.fetch=async(input,init={})=>{
     const u=new URL(String(input)), method=init.method || 'GET';
     assert.equal(u.origin,ORIGIN,'external network forbidden');
+    const headers=new Headers(init.headers);
+    assert.equal(headers.get('apikey'),'synthetic-only');
+    assert.equal(headers.get('authorization'),'Bearer synthetic-only');
     const body=init.body ? JSON.parse(init.body) : null;
     requests.push({path:u.pathname,query:u.search,method,body});
     if (u.pathname==='/rest/v1/red_team_reports') {
       assert.equal(u.searchParams.get('report_id'),`eq.${JOB}`);
       if (method==='GET') {
+        assert.equal(u.searchParams.get('limit'),'1');
+        if(terminalWrites) assert.equal(u.searchParams.get('select'),'report_id,target_id,job_state');
         const lookup=Array.isArray(options.lookup)?options.lookup[deliveries.length-1]:options.lookup;
         if (lookup) {
           if (lookup==='throw') throw Error('synthetic lookup failure');
@@ -71,10 +76,12 @@ async function scenario(options, run) {
         return Response.json([structuredClone(job)]);
       }
       assert.equal(method,'PATCH');
+      assert.equal(headers.get('prefer'),'return=representation');
       const expected=u.searchParams.get('job_state')?.slice(3);
       assert.ok(['queued','running'].includes(expected),'conditional transition required');
       if(options.claimMiss && expected==='queued') return Response.json([]);
       if (body.job_state==='failed') {
+        assert.equal(body.failed_at,new Date(now).toISOString());
         terminalWrites++;
         if (options.terminal==='zero-running') return Response.json([]);
         if (options.terminal==='wrong-identity') return Response.json([{...job,report_id:'wrong-job',job_state:'failed'}]);
@@ -233,8 +240,8 @@ for(const terminal of ['reject','throw','invalid-json','non-array','null-row','m
     assert.ok(!s.requests.some(r=>r.body?.job_state==='queued'));
   }));
 }
-for(const reread of ['reject','throw','invalid-json','empty','non-array','null-row','multiple','wrong-id','wrong-target']) test(`4xx unknown readback ${reread}`,async()=>scenario({status:422,terminal:'zero-running',reread},async s=>{
-  const d=await s.deliver(3); assert.deepEqual([d.ack,d.retry,d.delays],[0,1,[60]]);
+for(const reread of ['reject','throw','invalid-json','empty','non-array','null-row','multiple','wrong-id','wrong-target']) for(const attempts of [1,3]) test(`4xx unknown readback ${reread} attempt${attempts}`,async()=>scenario({status:422,terminal:'zero-running',reread},async s=>{
+  const d=await s.deliver(attempts); assert.deepEqual([d.ack,d.retry,d.delays],[0,1,[60]]);
   assert.equal(s.rejectedBodyReads,0); assert.equal(s.executions,1); assert.equal(s.terminalWrites,1);
   assert.equal(s.requests.filter(r=>r.method==='GET').length,2);
 }));
@@ -331,7 +338,7 @@ test('correction: already-completed reread does not overwrite Target as failed',
   assert.equal(s.deliveries[0].ack,1); assert.equal(s.deliveries[0].retry,0);
   assert.ok(!s.requests.some(r=>r.body?.last_scan_status==='failed'));
 }));
-for(const [status,marker] of [[500,'invalid'],[503,MARKER],[200,MARKER]]) {
+for(const [status,marker] of [[500,'invalid'],[503,MARKER],[200,MARKER],[400,MARKER]]) {
   test(`correction: marker/status mismatch ${status}/${marker} cannot select new failure code`,async()=>scenario({status,marker},async s=>{
     await s.deliver(1); assert.ok(!s.requests.some(r=>r.body?.failure_code==='RESULT_STORAGE_REJECTED'));
   }));
