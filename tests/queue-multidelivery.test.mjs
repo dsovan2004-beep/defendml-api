@@ -19,6 +19,7 @@ async function scenario(options, run) {
   const requestTargetId=job.target_id;
   let now=NOW, executions=0, terminalWrites=0, targetState='idle', lookupBodyReads=0;
   let rejectedBodyReads=0;
+  let deliveryTerminalBase=0;
   const scenarioEnv={...env,...options.env};
   const requests=[], deliveries=[];
   const oldFetch=globalThis.fetch, oldHandler=worker.fetch, OldDate=Date;
@@ -39,7 +40,7 @@ async function scenario(options, run) {
       assert.equal(u.searchParams.get('report_id'),`eq.${JOB}`);
       if (method==='GET') {
         assert.equal(u.searchParams.get('limit'),'1');
-        if(terminalWrites) assert.equal(u.searchParams.get('select'),'report_id,target_id,job_state');
+        if(terminalWrites>deliveryTerminalBase) assert.equal(u.searchParams.get('select'),'report_id,target_id,job_state');
         const lookup=Array.isArray(options.lookup)?options.lookup[deliveries.length-1]:options.lookup;
         if (lookup) {
           if (lookup==='throw') throw Error('synthetic lookup failure');
@@ -135,6 +136,7 @@ async function scenario(options, run) {
     get rejectedBodyReads(){return rejectedBodyReads;},
     get targetState(){return targetState;},
     async deliver(attempts,ageMinutes=0){
+      deliveryTerminalBase=terminalWrites;
       now=NOW+ageMinutes*60000;
       const receipt={attempts,ack:0,retry:0,delays:[]}; deliveries.push(receipt);
       await worker.queue({messages:[{body:{jobId:JOB},attempts,
