@@ -7,8 +7,8 @@ import { runToolActionCallbackScan } from './action-callback-scan.mjs';
 import { makeJournalStore, ingestCanary } from './canary-journal.mjs';
 import { releaseValidationTargets, scanReleaseHeld } from './scan-release-hold.mjs';
 import { admitScanJob, busyRetryDelaySeconds, claimScanJob, failScanJob, isUuid, readScanJob,
-  recoverScanJob, runScanJobSweep, scanJobConfig, scanJobLease, sendScanJob, SCAN_JOB_HEADER }
-  from './scan-job-lease.mjs';
+  recoverScanJob, runScanJobSweep, scanJobConfig, scanJobLease, sendScanJob, SCAN_JOB_HEADER,
+  checkScanJobHealth } from './scan-job-lease.mjs';
 import { buildScanJobMessage, buildTargetSensitiveValues, redactTargetSecrets,
   safeTargetUrl, TARGET_SECRET_MIN_LENGTH } from './worker-helpers.mjs';
 export { CanaryJournal } from './canary-journal.mjs';
@@ -195,6 +195,13 @@ const worker = {
       );
       ctx.waitUntil(logEvent({ status: 200, action: "OK" }));
       return resp;
+    }
+
+    // Scan-job health (queue recovery P7): an external monitor alerts the owner on any
+    // non-200. Counts only; see checkScanJobHealth.
+    if (url.pathname === "/api/health/scan-jobs" && request.method === "GET") {
+      const health = await checkScanJobHealth(env);
+      return withCORS(json(health.body, health.status, { "cache-control": "no-store" }), request);
     }
 
     // ── Controlled internal validation fixture (Phase 1, AI Application) ─────

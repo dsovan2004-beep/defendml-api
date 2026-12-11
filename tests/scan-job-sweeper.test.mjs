@@ -18,6 +18,7 @@ async function sweep(db, env = {}) {
     return { ...out, log };
   } finally { worker.fetch = original; }
 }
+const auditWrites = (db) => db.requests.filter((r) => r.path === '/rest/v1/audit_logs').length;
 const escalations = (log) => log.lines.filter(([kind, x]) => kind === 'error' && JSON.parse(x).type === 'scan_job.escalation').map(([, x]) => JSON.parse(x));
 
 test('bounded, fair candidate query: 25 per run, 3 per organization, 10-minute dispatch age', async () => {
@@ -80,8 +81,9 @@ test('a failed re-send still counts toward the budget and raises the failure sig
   const { summary, log } = await sweep(db);
   assert.deepEqual([summary.send_failed, db.job().dispatch_attempts, db.sends.length], [1, 1, 0]);
   assert.equal(escalations(log).length, 1);
-  assert.equal(db.audit.length, 1, 'best-effort audit row');
-  assert.equal(db.audit[0].category, 'scan_job_queue');
+  // A sweeper event names no organization, so an audit row would violate the live
+  // exactly-one-organization CHECK; the signal is the log line and the health check.
+  assert.equal(auditWrites(db), 0);
 });
 
 test('release hold: held Targets are excluded (no recovery, re-send or DISPATCH_LOST)', async () => {
@@ -143,7 +145,7 @@ test('candidate query failure raises the escalation signal and changes nothing',
   const out = await sweep(db);
   assert.equal(out.status, 'failed');
   assert.equal(escalations(out.log)[0].reason, 'sweeper_candidates_unavailable');
-  assert.equal(db.audit.length, 1);
+  assert.equal(auditWrites(db), 0);
 });
 
 test('backlog at the per-run cap raises the escalation signal', async () => {

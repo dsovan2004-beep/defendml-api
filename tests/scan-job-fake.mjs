@@ -204,6 +204,13 @@ export function createJobDatabase({
     }
     if (url.pathname === '/rest/v1/red_team_reports') {
       assert.equal(method, 'GET', 'job rows are changed only through RPCs');
+      const states = url.searchParams.get('job_state')?.match(/^in\.\((.*)\)$/);
+      if (states && !url.searchParams.has('report_id')) {
+        const wanted = states[1].split(',');
+        const limit = Number(url.searchParams.get('limit') || Infinity);
+        const listed = [...jobs.values()].filter((x) => wanted.includes(x.job_state)).slice(0, limit);
+        return Response.json(listed.map((x) => project(x, url.searchParams.get('select'))));
+      }
       const id = url.searchParams.get('report_id')?.replace(/^eq\./, '');
       let j = jobs.get(id);
       const state = url.searchParams.get('job_state');
@@ -232,6 +239,13 @@ export function createJobDatabase({
     }
     if (url.pathname === '/rest/v1/audit_logs') {
       assert.equal(method, 'POST');
+      // Live CHECK audit_logs_exactly_one_organization_model: exactly one of org_id and
+      // current_organization_id is set.
+      for (const row of [body].flat()) {
+        if ((row.org_id != null) === (row.current_organization_id != null)) {
+          return Response.json({ code: '23514', message: 'audit_logs_exactly_one_organization_model' }, { status: 400 });
+        }
+      }
       audit.push(body);
       return new Response(null, { status: 201 });
     }

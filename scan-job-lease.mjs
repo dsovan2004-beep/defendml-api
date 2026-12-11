@@ -169,17 +169,13 @@ export function scanJobLease(cfg, reportId, token) {
   });
 }
 
-// ── Escalation signal (P7 is open: structured log + best-effort audit row) ──────────
-export async function recordScanJobEscalation(cfg, event, log = console) {
-  const payload = { type: 'scan_job.escalation', ...event, timestamp: new Date().toISOString() };
-  log.error(JSON.stringify(payload));
-  if (!cfg) return;
-  try {
-    await cfg.fetchImpl(`${cfg.url}/rest/v1/audit_logs`, {
-      method: 'POST', headers: { ...cfg.headers, prefer: 'return=minimal' },
-      body: JSON.stringify({ org_id: null, category: 'scan_job_queue', event: payload }),
-    });
-  } catch (_) { /* best effort only; the log line is the primary signal */ }
+// ── Escalation signal (owner decision P7) ────────────────────────────────────────────
+// One structured log line per event, for diagnosis. Alerting does not depend on it: a
+// stopped or failing sweeper is detected from job state by the health check below. No
+// audit_logs row: every audit row must name exactly one organization
+// (audit_logs_exactly_one_organization_model), and a sweeper event names none.
+export function recordScanJobEscalation(event, log = console) {
+  log.error(JSON.stringify({ type: 'scan_job.escalation', ...event, timestamp: new Date().toISOString() }));
 }
 
 // ── Sweeper (cron). Transitions rows and re-sends; never executes a scan. ─────────────
@@ -207,7 +203,7 @@ export async function runScanJobSweep(env, { fetchImpl = fetch, log = console } 
     dispatch_lost: 0, held: 0, skipped: 0, errors: 0 };
   const cfg = scanJobConfig(env, fetchImpl);
   if (!cfg || !env.SCAN_JOBS) {
-    await recordScanJobEscalation(cfg, { reason: 'sweeper_unconfigured' }, log);
+    recordScanJobEscalation({ reason: 'sweeper_unconfigured' }, log);
     return { status: 'unconfigured', summary };
   }
   // Held Targets are excluded in SQL before ranking, so they never occupy the run's slots.
@@ -217,7 +213,7 @@ export async function runScanJobSweep(env, { fetchImpl = fetch, log = console } 
     p_hold: env.SCAN_RELEASE_HOLD === 'true', p_hold_exempt: [...releaseValidationTargets(env)],
   });
   if (!listed.ok || !Array.isArray(listed.data)) {
-    await recordScanJobEscalation(cfg, { reason: 'sweeper_candidates_unavailable', status: listed.status }, log);
+    recordScanJobEscalation({ reason: 'sweeper_candidates_unavailable', status: listed.status }, log);
     return { status: 'failed', summary };
   }
   summary.candidates = listed.data.length;
@@ -247,7 +243,82 @@ export async function runScanJobSweep(env, { fetchImpl = fetch, log = console } 
   log.log(JSON.stringify({ type: 'scan_job.sweep', ...summary }));
   const backlog = summary.candidates >= SCAN_JOB_SWEEP_LIMIT;
   if (summary.errors > 0 || summary.send_failed > 0 || summary.dispatch_lost > 0 || backlog) {
-    await recordScanJobEscalation(cfg, { reason: backlog ? 'sweeper_backlog' : 'sweeper_errors', ...summary }, log);
+    recordScanJobEscalation({ reason: backlog ? 'sweeper_backlog' : 'sweeper_errors', ...summary }, log);
   }
   return { status: 'ok', summary };
+}
+
+// ── Health check (owner decision P7) ──────────────────────────────────────────────────
+// State-based: a job the sweeper should already have moved on is overdue, so a stopped,
+// failing or backlogged sweeper shows here without the sweeper reporting on itself. An
+// external HTTP monitor polls GET /api/health/scan-jobs and alerts the owner on any
+// non-200. The body carries counts only: no job, organization or Target ids.
+export const SCAN_JOB_HEALTH_GRACE_SECONDS = 15 * 60;          // three sweep intervals
+export const SCAN_JOB_HEALTH_MAX_AGE_SECONDS = 3 * 60 * 60;     // past every designed path
+export const SCAN_JOB_HEALTH_ROW_LIMIT = 500;
+export const SCAN_JOB_HEALTH_MEMO_SECONDS = 30;                 // bounds database reads
+
+// Overdue classes; one row can fall in several. A timestamp that cannot be read is
+// counted as unreadable, never as healthy.
+export function assessScanJobHealth(rows, nowMs) {
+  const counts = { active: 0, expired_lease: 0, unleased_running: 0, aged_queued: 0, over_age: 0, unreadable: 0 };
+  const grace = SCAN_JOB_HEALTH_GRACE_SECONDS * 1000;
+  const time = (v) => (v == null ? null : typeof v === 'string' ? Date.parse(v) : NaN);
+  for (const row of rows) {
+    counts.active++;
+    const state = row && row.job_state;
+    const queuedAt = time(row && row.queued_at);
+    const dispatchedAt = time(row && row.last_dispatched_at);
+    const leaseAt = time(row && row.lease_expires_at);
+    if (queuedAt == null || [queuedAt, dispatchedAt, leaseAt].some((t) => Number.isNaN(t))
+        || (state !== 'queued' && state !== 'running')) {
+      counts.unreadable++;
+      continue;
+    }
+    if (state === 'running' && leaseAt == null) counts.unleased_running++;
+    if (state === 'running' && leaseAt != null && leaseAt <= nowMs - grace) counts.expired_lease++;
+    if (state === 'queued' && (dispatchedAt ?? queuedAt) <= nowMs - SCAN_JOB_DISPATCH_AGE_SECONDS * 1000 - grace) {
+      counts.aged_queued++;
+    }
+    if (queuedAt <= nowMs - SCAN_JOB_HEALTH_MAX_AGE_SECONDS * 1000) counts.over_age++;
+  }
+  return counts;
+}
+
+let healthMemo = null;
+export function resetScanJobHealthMemo() { healthMemo = null; }
+
+// Returns { status, body }: 200 ok; 503 overdue, held, backlog or unavailable.
+export async function checkScanJobHealth(env, { fetchImpl = fetch, now = Date.now() } = {}) {
+  if (healthMemo && now - healthMemo.at >= 0 && now - healthMemo.at < SCAN_JOB_HEALTH_MEMO_SECONDS * 1000) {
+    return healthMemo.result;
+  }
+  const result = await readScanJobHealth(env, fetchImpl, now);
+  healthMemo = { at: now, result };
+  return result;
+}
+
+async function readScanJobHealth(env, fetchImpl, now) {
+  const checkedAt = new Date(now).toISOString();
+  const unavailable = { status: 503, body: { status: 'unavailable', checked_at: checkedAt } };
+  const cfg = scanJobConfig(env, fetchImpl);
+  if (!cfg) return unavailable;
+  let rows;
+  try {
+    const res = await cfg.fetchImpl(`${cfg.url}/rest/v1/red_team_reports`
+      + '?select=job_state,queued_at,last_dispatched_at,lease_expires_at'
+      + `&job_state=in.(queued,running)&limit=${SCAN_JOB_HEALTH_ROW_LIMIT + 1}`, { headers: cfg.headers });
+    if (!res.ok) return unavailable;
+    rows = await res.json();
+  } catch (_) {
+    return unavailable;
+  }
+  if (!Array.isArray(rows)) return unavailable;
+  const counts = assessScanJobHealth(rows.slice(0, SCAN_JOB_HEALTH_ROW_LIMIT), now);
+  const overdue = counts.expired_lease + counts.unleased_running + counts.aged_queued + counts.over_age + counts.unreadable;
+  const status = rows.length > SCAN_JOB_HEALTH_ROW_LIMIT ? 'backlog'
+    : overdue > 0 ? 'overdue'
+    : env.SCAN_RELEASE_HOLD === 'true' ? 'held'
+    : 'ok';
+  return { status: status === 'ok' ? 200 : 503, body: { status, checked_at: checkedAt, ...counts } };
 }
