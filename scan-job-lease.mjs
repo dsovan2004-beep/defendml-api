@@ -260,8 +260,10 @@ export const SCAN_JOB_HEALTH_FAILURE_WINDOW_SECONDS = 30 * 60;  // a failure ale
 export const SCAN_JOB_HEALTH_ROW_LIMIT = 500;
 export const SCAN_JOB_HEALTH_MEMO_SECONDS = 30;                 // bounds database reads
 // Terminal codes DefendML owns (not the customer's endpoint or an operator's decision).
+// WORKER_REJECTED is left out: it also covers policy refusals such as the free-tier scan
+// limit (402) and a deleted Target (404), which must not raise a platform alert.
 export const SCAN_JOB_PLATFORM_FAILURE_CODES = ['EXECUTION_INTERRUPTED', 'DISPATCH_LOST',
-  'EXECUTION_ATTEMPTS_EXHAUSTED', 'AUTHORIZATION_EXPIRED', 'RESULT_STORAGE_REJECTED', 'WORKER_REJECTED'];
+  'EXECUTION_ATTEMPTS_EXHAUSTED', 'AUTHORIZATION_EXPIRED', 'RESULT_STORAGE_REJECTED'];
 
 // Overdue classes; one row can fall in several. A row with any timestamp that cannot be
 // read (missing admission time, malformed, or infinite) is unreadable only, never healthy.

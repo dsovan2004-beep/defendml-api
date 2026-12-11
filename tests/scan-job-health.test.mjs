@@ -45,7 +45,7 @@ test('no active jobs, no recent failures: 200 ok; two narrow service-role reads'
   assert.equal(failed.searchParams.get('select'), 'failure_code');
   assert.equal(failed.searchParams.get('job_state'), 'eq.failed');
   assert.equal(failed.searchParams.get('failed_at'), `gte.${at(30)}`);
-  assert.equal(failed.searchParams.get('failure_code'), 'in.(EXECUTION_INTERRUPTED,DISPATCH_LOST,EXECUTION_ATTEMPTS_EXHAUSTED,AUTHORIZATION_EXPIRED,RESULT_STORAGE_REJECTED,WORKER_REJECTED)');
+  assert.equal(failed.searchParams.get('failure_code'), 'in.(EXECUTION_INTERRUPTED,DISPATCH_LOST,EXECUTION_ATTEMPTS_EXHAUSTED,AUTHORIZATION_EXPIRED,RESULT_STORAGE_REJECTED)');
   for (const c of out.calls) {
     assert.equal(c.init.method, undefined, 'GET only');
     assert.equal(new Headers(c.init.headers).get('apikey'), SERVICE_KEY);
@@ -58,8 +58,8 @@ test('a recent failure DefendML owns: 503 failing even with nothing active (lost
   assert.deepEqual(out.body, { status: 'failing', checked_at: new Date(NOW).toISOString(), active: 0, ...ZERO, recent_failures: 2 });
   assert.equal((await check([{ job_state: 'queued', queued_at: at(40), last_dispatched_at: null }], { failures: [{}] })).body.status, 'overdue', 'overdue wins');
   assert.equal((await check([], { failures: [{}] }, { ...ENV, SCAN_RELEASE_HOLD: 'true' })).body.status, 'failing', 'failing wins over held');
-  assert.deepEqual(SCAN_JOB_PLATFORM_FAILURE_CODES.filter((c) => ['INVALID_TARGET', 'TARGET_INACTIVE', 'OPERATOR_TERMINATED', 'RELEASE_ROLLBACK'].includes(c)), [],
-    'customer-side and operator codes do not alert');
+  assert.deepEqual(SCAN_JOB_PLATFORM_FAILURE_CODES.filter((c) => ['INVALID_TARGET', 'TARGET_INACTIVE', 'WORKER_REJECTED', 'OPERATOR_TERMINATED', 'RELEASE_ROLLBACK'].includes(c)), [],
+    'customer-side, policy (WORKER_REJECTED includes the free-tier limit) and operator codes do not alert');
 });
 
 test('jobs inside every designed deadline are healthy', async () => {
@@ -192,4 +192,17 @@ test('route: GET /api/health/scan-jobs reads the real job rows; a stopped sweepe
   out = await get();
   assert.deepEqual([out.status, out.body.status, out.body.active], [200, 'ok', 0]);
   assert.equal(db.directWrites().length, 0, 'the health check never writes');
+});
+
+test('a policy refusal (free-tier scan limit -> WORKER_REJECTED) does not raise a platform alert', async () => {
+  const JOB = '40000000-0000-4000-8000-000000000912';
+  const db = createJobDatabase({ jobId: JOB });
+  db.claimNow();
+  assert.equal(db.rpc.scan_job_fail({ p_report_id: JOB, p_token: db.job().lease_token, p_failure_code: 'WORKER_REJECTED', p_report_fields: null }), true);
+  assert.equal(db.job().failure_code, 'WORKER_REJECTED');
+  resetScanJobHealthMemo();
+  const res = await withGlobals(db, () => worker.fetch(new Request('https://api.synthetic.invalid/api/health/scan-jobs'), db.env(), { waitUntil() {} }));
+  const body = await res.json();
+  assert.deepEqual([res.status, body.status, body.recent_failures], [200, 'ok', 0]);
+  resetScanJobHealthMemo();
 });
