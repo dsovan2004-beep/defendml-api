@@ -204,11 +204,17 @@ export function createJobDatabase({
     }
     if (url.pathname === '/rest/v1/red_team_reports') {
       assert.equal(method, 'GET', 'job rows are changed only through RPCs');
-      const states = url.searchParams.get('job_state')?.match(/^in\.\((.*)\)$/);
-      if (states && !url.searchParams.has('report_id')) {
-        const wanted = states[1].split(',');
+      if (!url.searchParams.has('report_id')) {
+        // Listing (health check): job_state in./eq., failure_code in., failed_at gte.
+        const list = (v) => v?.match(/^in\.\((.*)\)$/)?.[1].split(',') ?? (v?.startsWith('eq.') ? [v.slice(3)] : null);
+        const states = list(url.searchParams.get('job_state'));
+        const codes = list(url.searchParams.get('failure_code'));
+        const since = url.searchParams.get('failed_at')?.replace(/^gte\./, '');
+        assert.ok(states, 'listing needs a job_state filter');
         const limit = Number(url.searchParams.get('limit') || Infinity);
-        const listed = [...jobs.values()].filter((x) => wanted.includes(x.job_state)).slice(0, limit);
+        const listed = [...jobs.values()].filter((x) => states.includes(x.job_state)
+          && (!codes || codes.includes(x.failure_code))
+          && (!since || (x.failed_at != null && x.failed_at >= Date.parse(since)))).slice(0, limit);
         return Response.json(listed.map((x) => project(x, url.searchParams.get('select'))));
       }
       const id = url.searchParams.get('report_id')?.replace(/^eq\./, '');

@@ -249,17 +249,22 @@ export async function runScanJobSweep(env, { fetchImpl = fetch, log = console } 
 }
 
 // ── Health check (owner decision P7) ──────────────────────────────────────────────────
-// State-based: a job the sweeper should already have moved on is overdue, so a stopped,
-// failing or backlogged sweeper shows here without the sweeper reporting on itself. An
-// external HTTP monitor polls GET /api/health/scan-jobs and alerts the owner on any
-// non-200. The body carries counts only: no job, organization or Target ids.
+// State-based: a job the sweeper should already have moved on is overdue, and a recent
+// failure DefendML owns is failing, so a stopped or failing sweeper, a lost queue and a
+// crashing executor all show here without the sweeper reporting on itself. An external
+// HTTP monitor polls GET /api/health/scan-jobs and alerts the owner on any non-200. The
+// body carries counts only: no job, organization or Target ids.
 export const SCAN_JOB_HEALTH_GRACE_SECONDS = 15 * 60;          // three sweep intervals
-export const SCAN_JOB_HEALTH_MAX_AGE_SECONDS = 3 * 60 * 60;     // past every designed path
+export const SCAN_JOB_HEALTH_MAX_AGE_SECONDS = 3 * 60 * 60;     // operational escalation
+export const SCAN_JOB_HEALTH_FAILURE_WINDOW_SECONDS = 30 * 60;  // a failure alerts this long
 export const SCAN_JOB_HEALTH_ROW_LIMIT = 500;
 export const SCAN_JOB_HEALTH_MEMO_SECONDS = 30;                 // bounds database reads
+// Terminal codes DefendML owns (not the customer's endpoint or an operator's decision).
+export const SCAN_JOB_PLATFORM_FAILURE_CODES = ['EXECUTION_INTERRUPTED', 'DISPATCH_LOST',
+  'EXECUTION_ATTEMPTS_EXHAUSTED', 'AUTHORIZATION_EXPIRED', 'RESULT_STORAGE_REJECTED', 'WORKER_REJECTED'];
 
-// Overdue classes; one row can fall in several. A timestamp that cannot be read is
-// counted as unreadable, never as healthy.
+// Overdue classes; one row can fall in several. A row with any timestamp that cannot be
+// read (missing admission time, malformed, or infinite) is unreadable only, never healthy.
 export function assessScanJobHealth(rows, nowMs) {
   const counts = { active: 0, expired_lease: 0, unleased_running: 0, aged_queued: 0, over_age: 0, unreadable: 0 };
   const grace = SCAN_JOB_HEALTH_GRACE_SECONDS * 1000;
@@ -285,17 +290,30 @@ export function assessScanJobHealth(rows, nowMs) {
   return counts;
 }
 
+// Concurrent requests in one isolate share one read: the memo holds the in-flight promise.
 let healthMemo = null;
 export function resetScanJobHealthMemo() { healthMemo = null; }
 
-// Returns { status, body }: 200 ok; 503 overdue, held, backlog or unavailable.
-export async function checkScanJobHealth(env, { fetchImpl = fetch, now = Date.now() } = {}) {
+// Resolves { status, body }: 200 ok; 503 backlog, overdue, failing, held or unavailable.
+export function checkScanJobHealth(env, { fetchImpl = fetch, now = Date.now() } = {}) {
   if (healthMemo && now - healthMemo.at >= 0 && now - healthMemo.at < SCAN_JOB_HEALTH_MEMO_SECONDS * 1000) {
-    return healthMemo.result;
+    return healthMemo.promise;
   }
-  const result = await readScanJobHealth(env, fetchImpl, now);
-  healthMemo = { at: now, result };
-  return result;
+  const promise = readScanJobHealth(env, fetchImpl, now)
+    .catch(() => ({ status: 503, body: { status: 'unavailable', checked_at: new Date(now).toISOString() } }));
+  healthMemo = { at: now, promise };
+  return promise;
+}
+
+async function readRows(cfg, query) {
+  try {
+    const res = await cfg.fetchImpl(`${cfg.url}/rest/v1/red_team_reports?${query}`, { headers: cfg.headers });
+    if (!res.ok) return null;
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 async function readScanJobHealth(env, fetchImpl, now) {
@@ -303,22 +321,22 @@ async function readScanJobHealth(env, fetchImpl, now) {
   const unavailable = { status: 503, body: { status: 'unavailable', checked_at: checkedAt } };
   const cfg = scanJobConfig(env, fetchImpl);
   if (!cfg) return unavailable;
-  let rows;
-  try {
-    const res = await cfg.fetchImpl(`${cfg.url}/rest/v1/red_team_reports`
-      + '?select=job_state,queued_at,last_dispatched_at,lease_expires_at'
-      + `&job_state=in.(queued,running)&limit=${SCAN_JOB_HEALTH_ROW_LIMIT + 1}`, { headers: cfg.headers });
-    if (!res.ok) return unavailable;
-    rows = await res.json();
-  } catch (_) {
-    return unavailable;
-  }
-  if (!Array.isArray(rows)) return unavailable;
+  const since = new Date(now - SCAN_JOB_HEALTH_FAILURE_WINDOW_SECONDS * 1000).toISOString();
+  const [rows, failures] = await Promise.all([
+    readRows(cfg, 'select=job_state,queued_at,last_dispatched_at,lease_expires_at'
+      + `&job_state=in.(queued,running)&limit=${SCAN_JOB_HEALTH_ROW_LIMIT + 1}`),
+    readRows(cfg, `select=failure_code&job_state=eq.failed&failed_at=gte.${encodeURIComponent(since)}`
+      + `&failure_code=in.(${SCAN_JOB_PLATFORM_FAILURE_CODES.join(',')})&limit=${SCAN_JOB_HEALTH_ROW_LIMIT + 1}`),
+  ]);
+  if (!rows || !failures) return unavailable;
   const counts = assessScanJobHealth(rows.slice(0, SCAN_JOB_HEALTH_ROW_LIMIT), now);
+  const recentFailures = Math.min(failures.length, SCAN_JOB_HEALTH_ROW_LIMIT);
   const overdue = counts.expired_lease + counts.unleased_running + counts.aged_queued + counts.over_age + counts.unreadable;
   const status = rows.length > SCAN_JOB_HEALTH_ROW_LIMIT ? 'backlog'
     : overdue > 0 ? 'overdue'
+    : recentFailures > 0 ? 'failing'
     : env.SCAN_RELEASE_HOLD === 'true' ? 'held'
     : 'ok';
-  return { status: status === 'ok' ? 200 : 503, body: { status, checked_at: checkedAt, ...counts } };
+  return { status: status === 'ok' ? 200 : 503,
+    body: { status, checked_at: checkedAt, ...counts, recent_failures: recentFailures } };
 }
