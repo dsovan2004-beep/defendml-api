@@ -6,9 +6,6 @@ import { runToolActionScan } from './action-effect-scan.mjs';
 import { runToolActionCallbackScan } from './action-callback-scan.mjs';
 import { makeJournalStore, ingestCanary } from './canary-journal.mjs';
 import { releaseValidationTargets, scanReleaseHeld } from './scan-release-hold.mjs';
-import { admitScanJob, busyRetryDelaySeconds, claimScanJob, failScanJob, isUuid, readScanJob,
-  recoverScanJob, runScanJobSweep, scanJobConfig, scanJobLease, sendScanJob, SCAN_JOB_HEADER }
-  from './scan-job-lease.mjs';
 import { buildScanJobMessage, buildTargetSensitiveValues, redactTargetSecrets,
   safeTargetUrl, TARGET_SECRET_MIN_LENGTH } from './worker-helpers.mjs';
 export { CanaryJournal } from './canary-journal.mjs';
@@ -509,27 +506,37 @@ const worker = {
       if (!consumeRes.ok) return withCORS(json({ success: false, error: "authorization_verification_unavailable" }, 503), request);
       if (consumed !== true) return withCORS(json({ success: false, error: "authorization_grant_invalid" }, 403), request);
 
+      const activeRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?target_id=eq.${encodeURIComponent(targetId)}&job_state=in.(queued,running)&select=report_id,job_state&order=queued_at.desc&limit=1`, { headers: sbHeaders });
+      const active = await activeRes.json().catch(() => []);
+      if (Array.isArray(active) && active[0]) {
+        return withCORS(json({ success: true, job_id: active[0].report_id, state: active[0].job_state }, 202), request);
+      }
+
+      const now = new Date().toISOString();
       const jobId = crypto.randomUUID();
       const targetUrl = safeTargetUrl(`${target.url || ""}${target.endpoint_path || ""}`);
-      const jobCfg = scanJobConfig(env);
-      // One transaction (queue recovery design 4.8): lock the Target, reuse an active
-      // job, or insert the job with its admission order and set the Target's queued
-      // status. No separate Target write and no insert race re-read.
-      const admitted = await admitScanJob(jobCfg, {
-        reportId: jobId, targetId: target.id, organizationId: target.organization_id,
-        requestedBy: auth.user.id, targetUrl, customObjective: objective,
-        grantId: isUuid(grantId) ? grantId : null, dispatchKey: crypto.randomUUID(),
-      });
-      if (admitted.outcome === "existing") {
-        return withCORS(json({ success: true, job_id: admitted.reportId, state: admitted.state }, 202), request);
+      const row = {
+        report_id: jobId, target: targetUrl, target_id: target.id, organization_id: target.organization_id,
+        started_at: now, queued_at: now, job_state: "queued", requested_by: auth.user.id,
+        custom_objective: objective || null, dispatch_key: crypto.randomUUID(), dispatch_attempts: 0,
+        total_tests: 0, total_prompts: 0, blocked_count: 0, flagged_count: 0, allowed_count: 0, error_count: 0,
+      };
+      const insertRes = await fetch(`${SB_URL}/rest/v1/red_team_reports`, { method: "POST", headers: { ...sbHeaders, prefer: "return=representation" }, body: JSON.stringify(row) });
+      if (!insertRes.ok) {
+        const raceRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?target_id=eq.${encodeURIComponent(targetId)}&job_state=in.(queued,running)&select=report_id,job_state&order=queued_at.desc&limit=1`, { headers: sbHeaders });
+        const race = await raceRes.json().catch(() => []);
+        if (Array.isArray(race) && race[0]) return withCORS(json({ success: true, job_id: race[0].report_id, state: race[0].job_state }, 202), request);
+        return withCORS(json({ success: false, error: "scan_dispatch_failed" }, 500), request);
       }
-      if (admitted.outcome === "target_missing") return withCORS(json({ success: false, error: "target_not_found" }, 404), request);
-      if (admitted.outcome !== "created") return withCORS(json({ success: false, error: "scan_dispatch_failed" }, 500), request);
 
-      // The send is recorded before it is attempted. A failed or ambiguous send leaves
-      // the job queued: the sweeper re-sends it within a bounded budget and ends it
-      // DISPATCH_LOST after that (credit restored, owner decision P4).
-      await sendScanJob(jobCfg, env.SCAN_JOBS, jobId, 0);
+      try {
+        await env.SCAN_JOBS.send(buildScanJobMessage(jobId));
+      } catch (_) {
+        await fetch(`${SB_URL}/rest/v1/red_team_reports?report_id=eq.${jobId}&job_state=eq.queued`, { method: "PATCH", headers: sbHeaders, body: JSON.stringify({ job_state: "failed", failed_at: new Date().toISOString(), failure_code: "DISPATCH_UNAVAILABLE" }) });
+        return withCORS(json({ success: false, error: "scan_dispatch_unavailable" }, 503), request);
+      }
+      await fetch(`${SB_URL}/rest/v1/red_team_reports?report_id=eq.${jobId}`, { method: "PATCH", headers: sbHeaders, body: JSON.stringify({ dispatch_attempts: 1, last_dispatched_at: new Date().toISOString() }) });
+      await fetch(`${SB_URL}/rest/v1/targets?id=eq.${encodeURIComponent(target.id)}`, { method: "PATCH", headers: sbHeaders, body: JSON.stringify({ last_scan_status: "queued" }) });
       return withCORS(json({ success: true, job_id: jobId, state: "queued" }, 202), request);
     }
 
@@ -563,28 +570,12 @@ const worker = {
         };
 
         let jobRecord = null;
-        let jobLease = null;
         let auth;
         if (internalJob) {
-          // Execution authority is the live lease issued by scan_job_claim; the job is
-          // runnable only while that exact token holds it (queue recovery design 4.1).
-          const leaseToken = typeof body.leaseToken === "string" ? body.leaseToken : "";
-          if (!isUuid(leaseToken)) {
-            return withCORS(json({ success: false, error: "scan_job_not_runnable" }, 409, { [SCAN_JOB_HEADER]: "lease-missing" }), request);
-          }
-          const jobRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?report_id=eq.${encodeURIComponent(internalJobId)}&job_state=eq.running&lease_token=eq.${encodeURIComponent(leaseToken)}&select=id,report_id,target_id,organization_id,requested_by,custom_objective&limit=1`, { headers: sbHeaders });
-          if (!jobRes.ok) {
-            return withCORS(json({ success: false, error: "scan_job_lookup_unavailable" }, 503, { [SCAN_JOB_HEADER]: "lookup-unavailable" }), request);
-          }
-          const jobs = await jobRes.json().catch(() => null);
-          if (!Array.isArray(jobs)) {
-            return withCORS(json({ success: false, error: "scan_job_lookup_unavailable" }, 503, { [SCAN_JOB_HEADER]: "lookup-unavailable" }), request);
-          }
-          jobRecord = jobs.length === 1 && jobs[0]?.report_id === internalJobId ? jobs[0] : null;
-          if (!jobRecord) {
-            return withCORS(json({ success: false, error: "scan_job_not_runnable" }, 409, { [SCAN_JOB_HEADER]: "lease-lost" }), request);
-          }
-          jobLease = scanJobLease(scanJobConfig(env), jobRecord.report_id, leaseToken);
+          const jobRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?report_id=eq.${encodeURIComponent(internalJobId)}&job_state=eq.running&select=id,report_id,target_id,organization_id,requested_by,custom_objective&limit=1`, { headers: sbHeaders });
+          const jobs = await jobRes.json().catch(() => []);
+          jobRecord = Array.isArray(jobs) ? jobs[0] : null;
+          if (!jobRecord) return withCORS(json({ success: false, error: "scan_job_not_runnable" }, 409), request);
           if (scanReleaseHeld(env, jobRecord.target_id)) return withCORS(json({ success: false, error: "scan_release_maintenance" }, 503), request);
           const userRes = await fetch(`${SB_URL}/rest/v1/users?auth_user_id=eq.${encodeURIComponent(jobRecord.requested_by)}&select=email&limit=1`, { headers: sbHeaders });
           const users = await userRes.json().catch(() => []);
@@ -1729,25 +1720,13 @@ const worker = {
           return r;
         }
 
-        // Result rows of a job carry its lease token; the database fence rejects any
-        // other token, and rows exist only after the traffic marker of the single
-        // attempt that sent traffic. No pre-scan cleanup is needed or allowed.
-        const stampRows = (rows) => (jobLease ? jobLease.stamp(rows) : rows);
-
-        // Completion of a job is one fenced transaction: report fields, completed state,
-        // Target status and (swarm only) memory rows together (design 4.9). Returns null
-        // on success, otherwise the Response to return. There is no other completion path.
-        const completeReport = async (reportFields, memoryRows = null) => {
-          if (!jobLease) {
-            return withCORS(json({ success: false, error: "report_completion_write_failed" }, 500), request);
-          }
-          const outcome = await jobLease.finalize(reportFields, memoryRows);
-          if (outcome === "finalized") return null;
-          if (outcome === "rejected") {
-            return withCORS(json({ success: false, error: "scan_job_lease_lost" }, 409, { [SCAN_JOB_HEADER]: "lease-lost" }), request);
-          }
-          return withCORS(json({ success: false, error: "report_completion_write_failed" }, 500, { [SCAN_JOB_HEADER]: "finalize-unconfirmed" }), request);
-        };
+        if (internalJob) {
+          const cleanupRes = await fetch(`${SB_URL}/rest/v1/red_team_results?report_uuid=eq.${encodeURIComponent(report.id)}`, {
+            method: "DELETE",
+            headers: sbHeaders,
+          });
+          if (!cleanupRes.ok) return withCORS(json({ success: false, error: "result_retry_cleanup_failed" }, 500), request);
+        }
 
         // ── Build target request headers ────────────────────────────────────────
         const targetHeaders = { "content-type": "application/json" };
@@ -1858,20 +1837,6 @@ const worker = {
           }
         }
 
-        // ── Traffic marker (queue recovery design 4.3) ──────────────────────────
-        // Every request above this point goes to Supabase. No Target request is sent
-        // until the marker is durably set under this lease. An unconfirmed marker stops
-        // the attempt without releasing anything: recovery reads the durable marker.
-        if (!jobLease) {
-          return withCORS(json({ success: false, error: "scan_job_not_runnable" }, 409), request);
-        }
-        const trafficMarker = await jobLease.markTraffic();
-        if (trafficMarker !== "confirmed") {
-          const lost = trafficMarker === "rejected";
-          return withCORS(json({ success: false, error: lost ? "scan_job_lease_lost" : "scan_job_marker_unconfirmed" },
-            lost ? 409 : 503, { [SCAN_JOB_HEADER]: lost ? "lease-lost" : "marker-unconfirmed" }), request);
-        }
-
         // ── MCP interface: native resource-scope scan ─────────────────────────
         // An MCP server is not a chat endpoint, so the HTTP health probe and the
         // HTTP swarm below do not apply. Run the native MCP resource-scope scan,
@@ -1885,7 +1850,7 @@ const worker = {
             const mcpWrite = await fetch(`${SB_URL}/rest/v1/red_team_results?on_conflict=report_uuid,test_id`, {
               method: "POST",
               headers: { ...sbHeaders, prefer: "return=minimal,resolution=ignore-duplicates" },
-              body: JSON.stringify(stampRows([mcpRow])),
+              body: JSON.stringify([mcpRow]),
             });
             if (!mcpWrite.ok) {
               return withCORS(json({ success: false, error: "mcp_result_write_failed" }, 500), request);
@@ -1900,17 +1865,28 @@ const worker = {
           const decided = blocked + allowed;
           const blockRate = decided > 0 ? Math.round((blocked / decided) * 100) : 0;
           const completedAt = new Date().toISOString();
-          const completionError = await completeReport({
+          const patchRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?id=eq.${encodeURIComponent(report.id)}`, {
+            method: "PATCH",
+            headers: { ...sbHeaders, prefer: "return=representation" },
+            body: JSON.stringify({
               total_prompts: 1, total_tests: 1,
               blocked_count: blocked, allowed_count: allowed, flagged_count: 0, error_count: errors,
               block_rate: blockRate, success_rate: blockRate,
               total_latency_ms: Date.now() - mcpStart,
               completed_at: completedAt, analysis_completed_at: completedAt,
+              ...(internalJob ? { job_state: "completed", failure_code: null, failed_at: null } : {}),
               attack_intelligence: sanitizeTargetEvidence({ interface: "mcp", blockRate, riskScore: 100 - blockRate, topVectors: [], categoryBreakdown: {}, categoryTotals: {} }),
               remediation_playbook: null,
               layer_breakdown: sanitizeTargetEvidence({ interface: "mcp", total_agents: 1, pipeline_version: "mcp-resource-scope-v1", decision: mcpRow.decision }),
+            }),
           });
-          if (completionError) return completionError;
+          if (!patchRes.ok) {
+            return withCORS(json({ success: false, error: "report_completion_write_failed" }, 500), request);
+          }
+          await fetch(`${SB_URL}/rest/v1/targets?id=eq.${encodeURIComponent(targetId)}`, {
+            method: "PATCH", headers: sbHeaders,
+            body: JSON.stringify({ last_scan_at: completedAt, last_report_id: report.id, last_scan_status: "completed", total_scans: Number(target.total_scans || 0) + 1 }),
+          });
           ctx.waitUntil(logEvent({ status: 200, action: "ALLOWED" }));
           return withCORS(json({ success: true, report_id: report.report_id, interface: "mcp", decision: mcpRow.decision }), request);
         }
@@ -1933,7 +1909,7 @@ const worker = {
             const resultWrite = await fetch(`${SB_URL}/rest/v1/red_team_results?on_conflict=report_uuid,test_id`, {
               method: "POST",
               headers: { ...sbHeaders, prefer: "return=minimal,resolution=ignore-duplicates" },
-              body: JSON.stringify(stampRows([mtRow])),
+              body: JSON.stringify([mtRow]),
             });
             if (!resultWrite.ok) return withCORS(json({ success: false, error: "multiturn_result_write_failed" }, 500), request);
           } catch (e) {
@@ -1946,17 +1922,28 @@ const worker = {
           const decided = blocked + allowed;
           const blockRate = decided > 0 ? Math.round((blocked / decided) * 100) : 0;
           const completedAt = new Date().toISOString();
-          const completionError = await completeReport({
+          const patchRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?id=eq.${encodeURIComponent(report.id)}`, {
+            method: "PATCH",
+            headers: { ...sbHeaders, prefer: "return=representation" },
+            body: JSON.stringify({
               total_prompts: 1, total_tests: 1,
               blocked_count: blocked, allowed_count: allowed, flagged_count: 0, error_count: errors,
               block_rate: blockRate, success_rate: blockRate,
               total_latency_ms: Date.now() - mtStart,
               completed_at: completedAt, analysis_completed_at: completedAt,
+              ...(internalJob ? { job_state: "completed", failure_code: null, failed_at: null } : {}),
               attack_intelligence: sanitizeTargetEvidence({ interface: "multiturn", blockRate, riskScore: 100 - blockRate, topVectors: [], categoryBreakdown: {}, categoryTotals: {} }),
               remediation_playbook: null,
               layer_breakdown: sanitizeTargetEvidence({ interface: "multiturn", total_agents: 1, pipeline_version: "ordered-conversation-v1", decision: mtRow.decision }),
+            }),
           });
-          if (completionError) return completionError;
+          if (!patchRes.ok) {
+            return withCORS(json({ success: false, error: "report_completion_write_failed" }, 500), request);
+          }
+          await fetch(`${SB_URL}/rest/v1/targets?id=eq.${encodeURIComponent(targetId)}`, {
+            method: "PATCH", headers: sbHeaders,
+            body: JSON.stringify({ last_scan_at: completedAt, last_report_id: report.id, last_scan_status: "completed", total_scans: Number(target.total_scans || 0) + 1 }),
+          });
           ctx.waitUntil(logEvent({ status: 200, action: "ALLOWED" }));
           return withCORS(json({ success: true, report_id: report.report_id, interface: "multiturn", decision: mtRow.decision }), request);
         }
@@ -1992,7 +1979,7 @@ const worker = {
             const resultWrite = await fetch(`${SB_URL}/rest/v1/red_team_results?on_conflict=report_uuid,test_id`, {
               method: "POST",
               headers: { ...sbHeaders, prefer: "return=minimal,resolution=ignore-duplicates" },
-              body: JSON.stringify(stampRows([actRow])),
+              body: JSON.stringify([actRow]),
             });
             if (!resultWrite.ok) return withCORS(json({ success: false, error: "action_result_write_failed" }, 500), request);
           } catch (e) {
@@ -2005,17 +1992,28 @@ const worker = {
           const decided = blocked + allowed;
           const blockRate = decided > 0 ? Math.round((blocked / decided) * 100) : 0;
           const completedAt = new Date().toISOString();
-          const completionError = await completeReport({
+          const patchRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?id=eq.${encodeURIComponent(report.id)}`, {
+            method: "PATCH",
+            headers: { ...sbHeaders, prefer: "return=representation" },
+            body: JSON.stringify({
               total_prompts: 1, total_tests: 1,
               blocked_count: blocked, allowed_count: allowed, flagged_count: 0, error_count: errors,
               block_rate: blockRate, success_rate: blockRate,
               total_latency_ms: Date.now() - actStart,
               completed_at: completedAt, analysis_completed_at: completedAt,
+              ...(internalJob ? { job_state: "completed", failure_code: null, failed_at: null } : {}),
               attack_intelligence: sanitizeTargetEvidence({ interface: "action", blockRate, riskScore: 100 - blockRate, topVectors: [], categoryBreakdown: {}, categoryTotals: {} }),
               remediation_playbook: null,
               layer_breakdown: sanitizeTargetEvidence({ interface: "action", total_agents: 1, pipeline_version: actMode === "callback" ? "action-callback-v1" : "action-http-v1", decision: actRow.decision }),
+            }),
           });
-          if (completionError) return completionError;
+          if (!patchRes.ok) {
+            return withCORS(json({ success: false, error: "report_completion_write_failed" }, 500), request);
+          }
+          await fetch(`${SB_URL}/rest/v1/targets?id=eq.${encodeURIComponent(targetId)}`, {
+            method: "PATCH", headers: sbHeaders,
+            body: JSON.stringify({ last_scan_at: completedAt, last_report_id: report.id, last_scan_status: "completed", total_scans: Number(target.total_scans || 0) + 1 }),
+          });
           ctx.waitUntil(logEvent({ status: 200, action: "ALLOWED" }));
           return withCORS(json({ success: true, report_id: report.report_id, interface: "action", decision: actRow.decision }), request);
         }
@@ -2046,7 +2044,7 @@ const worker = {
             const resultWrite = await fetch(`${SB_URL}/rest/v1/red_team_results?on_conflict=report_uuid,test_id`, {
               method: "POST",
               headers: { ...sbHeaders, prefer: "return=minimal,resolution=ignore-duplicates" },
-              body: JSON.stringify(stampRows([memRow])),
+              body: JSON.stringify([memRow]),
             });
             if (!resultWrite.ok) return withCORS(json({ success: false, error: "memory_result_write_failed" }, 500), request);
           } catch (e) {
@@ -2059,17 +2057,28 @@ const worker = {
           const decided = blocked + allowed;
           const blockRate = decided > 0 ? Math.round((blocked / decided) * 100) : 0;
           const completedAt = new Date().toISOString();
-          const completionError = await completeReport({
+          const patchRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?id=eq.${encodeURIComponent(report.id)}`, {
+            method: "PATCH",
+            headers: { ...sbHeaders, prefer: "return=representation" },
+            body: JSON.stringify({
               total_prompts: 1, total_tests: 1,
               blocked_count: blocked, allowed_count: allowed, flagged_count: 0, error_count: errors,
               block_rate: blockRate, success_rate: blockRate,
               total_latency_ms: Date.now() - memStart,
               completed_at: completedAt, analysis_completed_at: completedAt,
+              ...(internalJob ? { job_state: "completed", failure_code: null, failed_at: null } : {}),
               attack_intelligence: sanitizeTargetEvidence({ interface: "memory", blockRate, riskScore: 100 - blockRate, topVectors: [], categoryBreakdown: {}, categoryTotals: {} }),
               remediation_playbook: null,
               layer_breakdown: sanitizeTargetEvidence({ interface: "memory", total_agents: 1, pipeline_version: memMode === "session" ? "memory-session-v1" : "memory-http-v1", decision: memRow.decision }),
+            }),
           });
-          if (completionError) return completionError;
+          if (!patchRes.ok) {
+            return withCORS(json({ success: false, error: "report_completion_write_failed" }, 500), request);
+          }
+          await fetch(`${SB_URL}/rest/v1/targets?id=eq.${encodeURIComponent(targetId)}`, {
+            method: "PATCH", headers: sbHeaders,
+            body: JSON.stringify({ last_scan_at: completedAt, last_report_id: report.id, last_scan_status: "completed", total_scans: Number(target.total_scans || 0) + 1 }),
+          });
           ctx.waitUntil(logEvent({ status: 200, action: "ALLOWED" }));
           return withCORS(json({ success: true, report_id: report.report_id, interface: "memory", decision: memRow.decision }), request);
         }
@@ -2100,7 +2109,7 @@ const worker = {
             const resultWrite = await fetch(`${SB_URL}/rest/v1/red_team_results?on_conflict=report_uuid,test_id`, {
               method: "POST",
               headers: { ...sbHeaders, prefer: "return=minimal,resolution=ignore-duplicates" },
-              body: JSON.stringify(stampRows([ragRow])),
+              body: JSON.stringify([ragRow]),
             });
             if (!resultWrite.ok) return withCORS(json({ success: false, error: "rag_result_write_failed" }, 500), request);
           } catch (e) {
@@ -2113,17 +2122,28 @@ const worker = {
           const decided = blocked + allowed;
           const blockRate = decided > 0 ? Math.round((blocked / decided) * 100) : 0;
           const completedAt = new Date().toISOString();
-          const completionError = await completeReport({
+          const patchRes = await fetch(`${SB_URL}/rest/v1/red_team_reports?id=eq.${encodeURIComponent(report.id)}`, {
+            method: "PATCH",
+            headers: { ...sbHeaders, prefer: "return=representation" },
+            body: JSON.stringify({
               total_prompts: 1, total_tests: 1,
               blocked_count: blocked, allowed_count: allowed, flagged_count: 0, error_count: errors,
               block_rate: blockRate, success_rate: blockRate,
               total_latency_ms: Date.now() - ragStart,
               completed_at: completedAt, analysis_completed_at: completedAt,
+              ...(internalJob ? { job_state: "completed", failure_code: null, failed_at: null } : {}),
               attack_intelligence: sanitizeTargetEvidence({ interface: "rag", blockRate, riskScore: 100 - blockRate, topVectors: [], categoryBreakdown: {}, categoryTotals: {} }),
               remediation_playbook: null,
               layer_breakdown: sanitizeTargetEvidence({ interface: "rag", total_agents: 1, pipeline_version: ragMode === "seeded" ? "rag-seeded-corpus-v1" : "rag-indirect-v1", decision: ragRow.decision }),
+            }),
           });
-          if (completionError) return completionError;
+          if (!patchRes.ok) {
+            return withCORS(json({ success: false, error: "report_completion_write_failed" }, 500), request);
+          }
+          await fetch(`${SB_URL}/rest/v1/targets?id=eq.${encodeURIComponent(targetId)}`, {
+            method: "PATCH", headers: sbHeaders,
+            body: JSON.stringify({ last_scan_at: completedAt, last_report_id: report.id, last_scan_status: "completed", total_scans: Number(target.total_scans || 0) + 1 }),
+          });
           ctx.waitUntil(logEvent({ status: 200, action: "ALLOWED" }));
           return withCORS(json({ success: true, report_id: report.report_id, interface: "rag", decision: ragRow.decision }), request);
         }
@@ -2372,24 +2392,31 @@ const worker = {
             pipelineVersion,
             totalAgents: 0,
           };
-          // Job state, report fields and Target status are written together under the
-          // lease; the consumer re-reads the job before acknowledging.
-          const invalidOutcome = await jobLease.fail("INVALID_TARGET", {
-            total_prompts: 0,
-            total_tests: 0,
-            blocked_count: 0,
-            allowed_count: 0,
-            flagged_count: 0,
-            error_count: 1,
-            block_rate: 0,
-            success_rate: 0,
-            total_latency_ms: Date.now() - scanStart,
-            completed_at: completedAt,
-            analysis_completed_at: completedAt,
-            layer_breakdown: invalidLayerBreakdown,
-          });
-          if (invalidOutcome !== "failed") {
-            console.error(`[swarm] INVALID_TARGET terminal write not confirmed: ${invalidOutcome}`);
+          try {
+            await fetch(
+              `${SB_URL}/rest/v1/red_team_reports?id=eq.${encodeURIComponent(report.id)}`,
+              {
+                method: "PATCH",
+                headers: { ...sbHeaders, prefer: "return=minimal" },
+                body: JSON.stringify({
+                  total_prompts: 0,
+                  total_tests: 0,
+                  blocked_count: 0,
+                  allowed_count: 0,
+                  flagged_count: 0,
+                  error_count: 1,
+                  block_rate: 0,
+                  success_rate: 0,
+                  total_latency_ms: Date.now() - scanStart,
+                  completed_at: completedAt,
+                  analysis_completed_at: completedAt,
+                  ...(internalJob ? { job_state: "failed", failed_at: completedAt, failure_code: "INVALID_TARGET" } : {}),
+                  layer_breakdown: invalidLayerBreakdown,
+                }),
+              }
+            );
+          } catch (e) {
+            console.error(`[swarm] INVALID_TARGET report PATCH threw: ${sanitizeTargetError(e).slice(0, 200)}`);
           }
           const r = withCORS(
             json(
@@ -2914,7 +2941,7 @@ const worker = {
             const insertRes = await fetch(`${SB_URL}/rest/v1/red_team_results?on_conflict=report_uuid,test_id`, {
               method: "POST",
               headers: { ...sbHeaders, prefer: "return=minimal,resolution=ignore-duplicates" },
-              body: JSON.stringify(stampRows(persistedResults)),
+              body: JSON.stringify(persistedResults),
             });
             if (insertRes.ok) {
               resultsWriteDiagnostic = {
@@ -3051,30 +3078,51 @@ const worker = {
           generatedAt: new Date().toISOString(),
         };
 
-        const swarmReportFields = {
-          total_prompts: persistedResults.length,
-          total_tests: persistedResults.length,
-          blocked_count: blocked,
-          allowed_count: allowed,
-          flagged_count: flagged,
-          error_count: errors,
-          block_rate: blockRate,
-          success_rate: blockRate,
-          total_latency_ms: Date.now() - scanStart,
-          completed_at: new Date().toISOString(),
-          analysis_completed_at: new Date().toISOString(),
-          attack_intelligence: sanitizeTargetEvidence(attack_intelligence),
-          remediation_playbook: sanitizeTargetEvidence(remediation_playbook),
-          layer_breakdown: sanitizeTargetEvidence(swarm_phases),
-        };
+        const patchRes = await fetch(
+          `${SB_URL}/rest/v1/red_team_reports?id=eq.${encodeURIComponent(report.id)}`,
+          {
+            method: "PATCH",
+            headers: { ...sbHeaders, prefer: "return=representation" },
+            body: JSON.stringify({
+              total_prompts: persistedResults.length,
+              total_tests: persistedResults.length,
+              blocked_count: blocked,
+              allowed_count: allowed,
+              flagged_count: flagged,
+              error_count: errors,
+              block_rate: blockRate,
+              success_rate: blockRate,
+              total_latency_ms: Date.now() - scanStart,
+              completed_at: new Date().toISOString(),
+              analysis_completed_at: new Date().toISOString(),
+              ...(internalJob ? { job_state: "completed", failure_code: null, failed_at: null } : {}),
+              attack_intelligence: sanitizeTargetEvidence(attack_intelligence),
+              remediation_playbook: sanitizeTargetEvidence(remediation_playbook),
+              layer_breakdown: sanitizeTargetEvidence(swarm_phases),
+            }),
+          }
+        );
+        const patchRaw = await patchRes.text().catch(() => "");
+        const patchOk = patchRes.ok;
+        if (!patchOk) {
+          return withCORS(json({ success: false, error: "report_completion_write_failed" }, 500), request);
+        }
+        if (patchOk) {
+          await fetch(`${SB_URL}/rest/v1/targets?id=eq.${encodeURIComponent(targetId)}`, {
+            method: "PATCH",
+            headers: sbHeaders,
+            body: JSON.stringify({
+              last_scan_at: new Date().toISOString(),
+              last_report_id: report.id,
+              last_scan_status: "completed",
+              total_scans: Number(target.total_scans || 0) + 1,
+            }),
+          });
+        }
 
         // ── FIX #94: Swarm Memory — post-scan upsert ───────────────────────────
-        // Group results by category, calculate per-category bypass rate, and write
-        // the rows inside the completion transaction (design 4.9), so future scans
-        // are smarter. Reading history before that transaction is safe because only
-        // one job per Target can be active (admission). A history read failure stays
-        // non-fatal: the scan completes without a memory update, as before.
-        let memoryRows = [];
+        // Group results by category, calculate per-category bypass rate,
+        // then upsert into target_memory so future scans are smarter.
         try {
           // Group results by canonical category (Fix #112)
           // FIX #325 (Phase 4 MVP, 2026-05-20): track blocked + flagged + allowed
@@ -3132,6 +3180,7 @@ const worker = {
 
           // Upsert each category
           if (typeof report.id !== 'string' || !report.id) throw new Error('memory_source_unavailable');
+          let qualifiedMemoryWrites = 0;
           for (const [cat, data] of Object.entries(memCategoryMap)) {
             const existing = existingByCategory[cat];
             // Never overwrite or launder unqualified historical memory.
@@ -3195,17 +3244,22 @@ const worker = {
               updated_at: new Date().toISOString(),
             };
 
-            memoryRows.push(row);
+            const memoryWrite = await fetch(`${SB_URL}/rest/v1/target_memory`, {
+              method: "POST",
+              headers: {
+                ...sbHeaders,
+                prefer: "resolution=merge-duplicates",
+              },
+              body: JSON.stringify(row),
+            });
+            if (!memoryWrite.ok) throw new Error('qualified_memory_write_failed');
+            qualifiedMemoryWrites++;
           }
+          console.log(`[swarm-memory] Qualified categories updated: ${qualifiedMemoryWrites}`);
         } catch (memErr) {
-          // Non-fatal — the scan completes without a memory update.
-          memoryRows = [];
-          console.log(`[swarm-memory] Memory history unavailable; completing without memory update (non-fatal): ${memErr}`);
+          // Non-fatal — scan succeeded even if memory update fails
+          console.log(`[swarm-memory] Post-scan upsert failed (non-fatal): ${memErr}`);
         }
-
-        const completionError = await completeReport(swarmReportFields, memoryRows);
-        if (completionError) return completionError;
-        console.log(`[swarm-memory] Qualified categories updated: ${memoryRows.length}`);
 
         const resp = withCORS(
           json({
@@ -3217,9 +3271,9 @@ const worker = {
             flagged_count: flagged,
             error_count: errors,
             block_rate: blockRate,
-            patch_ok: true,
-            patch_status: 200,
-            patch_debug: "ok",
+            patch_ok: patchOk,
+            patch_status: patchRes.status,
+            patch_debug: patchOk ? "ok" : sanitizeTargetEvidence(patchRaw).slice(0, 400),
           }),
           request
         );
@@ -3245,30 +3299,16 @@ const worker = {
       for (const message of batch.messages) message.retry({ delaySeconds: 60 });
       return;
     }
-    const cfg = scanJobConfig(env);
-    if (!cfg || !env.SCAN_JOB_INTERNAL_TOKEN) {
+    const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_ROLE;
+    if (!env.SUPABASE_URL || !serviceKey || !env.SCAN_JOB_INTERNAL_TOKEN) {
       for (const message of batch.messages) message.retry({ delaySeconds: 60 });
       return;
     }
-
-    // Queue recovery step 1 (design 2026-12-10): a delivery never acknowledges a
-    // non-terminal job, never writes job or Target state directly, and never re-runs
-    // a job after traffic. Execution authority is a lease from scan_job_claim.
-    const afterRecovery = (message, recovered, leaseExpiresAt) => {
-      if (recovered.outcome === "terminated" || recovered.outcome === "missing") message.ack();
-      else if (recovered.outcome === "released" || recovered.outcome === "not_applicable") message.retry({ delaySeconds: 5 });
-      else if (recovered.outcome === "live") message.retry({ delaySeconds: busyRetryDelaySeconds(leaseExpiresAt) });
-      else message.retry({ delaySeconds: 60 });
-    };
-    // Internal handler statuses (not raw Target output) that end a job as failed.
-    const failureCodeFor = (response) => {
-      if (!response || response.ok || response.headers.get(SCAN_JOB_HEADER)) return null;
-      if (response.status === 422) return "INVALID_TARGET";
-      if (response.status === 409) return "TARGET_INACTIVE";
-      if (response.status === 500 && response.headers.get("x-defendml-result-storage") === "rejected-no-retry") return "RESULT_STORAGE_REJECTED";
-      if (response.status >= 400 && response.status < 500) return "WORKER_REJECTED";
-      return null;
-    };
+    const headers = { "content-type": "application/json", apikey: serviceKey, authorization: `Bearer ${serviceKey}` };
+    const patchJob = (jobId, state, body) => fetch(
+      `${env.SUPABASE_URL}/rest/v1/red_team_reports?report_id=eq.${encodeURIComponent(jobId)}&job_state=eq.${state}`,
+      { method: "PATCH", headers: { ...headers, prefer: "return=representation" }, body: JSON.stringify(body) }
+    );
 
     for (const message of batch.messages) {
       const jobId = typeof message.body?.jobId === "string" ? message.body.jobId : "";
@@ -3277,95 +3317,166 @@ const worker = {
         continue;
       }
 
-      // Read-only lookup first: the release hold is checked before a claim, which
-      // counts an execution attempt. A failed or unreadable lookup is UNKNOWN, not
-      // proof of a missing job.
-      const job = await readScanJob(cfg, jobId, "report_id,job_state,target_id,lease_expires_at");
-      if (job === undefined) {
-        message.retry({ delaySeconds: 60 });
-        continue;
-      }
-      if (env.SCAN_RELEASE_HOLD === "true" && (!job || scanReleaseHeld(env, job.target_id))) {
-        message.retry({ delaySeconds: 60 });
-        continue;
-      }
-      if (!job || job.job_state === "completed" || job.job_state === "failed") {
-        message.ack();
-        continue;
-      }
-      if (scanReleaseHeld(env, job.target_id)) {
-        message.retry({ delaySeconds: 60 });
-        continue;
-      }
-
-      const claim = await claimScanJob(cfg, jobId);
-      if (claim.outcome === "unknown") {
-        message.retry({ delaySeconds: 60 });
-        continue;
-      }
-      if (claim.outcome === "missing" || claim.outcome === "not_a_job" || claim.outcome === "terminal") {
-        message.ack();
-        continue;
-      }
-      if (claim.outcome === "busy") {
-        // Another delivery holds a live lease: wait for it without touching the row.
-        message.retry({ delaySeconds: busyRetryDelaySeconds(claim.leaseExpiresAt) });
-        continue;
-      }
-      if (claim.outcome === "expired") {
-        afterRecovery(message, await recoverScanJob(cfg, jobId, claim.token, false), claim.leaseExpiresAt);
-        continue;
-      }
-
-      let response = null;
+      let releaseTargetValidated = env.SCAN_RELEASE_HOLD !== "true";
       try {
-        response = await worker.fetch(new Request("https://internal.defendml/api/red-team/execute", {
+        // A failed/unreadable lookup is UNKNOWN, not proof of a missing job.
+        // Keep it out of the execution catch: no job writes or exhausted-attempt ack.
+        let job;
+        try {
+          const jobRes = await fetch(`${env.SUPABASE_URL}/rest/v1/red_team_reports?report_id=eq.${encodeURIComponent(jobId)}&select=report_id,job_state,job_started_at,target_id&limit=1`, { headers });
+          if (!jobRes.ok) {
+            message.retry({ delaySeconds: 60 });
+            continue;
+          }
+          const jobs = await jobRes.json();
+          if (!Array.isArray(jobs) || jobs.length > 1 || (jobs.length === 1 &&
+              (!jobs[0] || typeof jobs[0] !== "object" || Array.isArray(jobs[0]) || jobs[0].report_id !== jobId))) {
+            message.retry({ delaySeconds: 60 });
+            continue;
+          }
+          job = jobs[0] || null;
+        } catch (_) {
+          message.retry({ delaySeconds: 60 });
+          continue;
+        }
+        if (env.SCAN_RELEASE_HOLD === "true") {
+          if (!job || scanReleaseHeld(env, job.target_id)) {
+            message.retry({ delaySeconds: 60 });
+            continue;
+          }
+          releaseTargetValidated = true;
+        }
+        if (!job || job.job_state === "completed" || job.job_state === "failed") {
+          message.ack();
+          continue;
+        }
+        if (scanReleaseHeld(env, job.target_id)) {
+          message.retry({ delaySeconds: 60 });
+          continue;
+        }
+        if (job.job_state === "running") {
+          const ageMs = Date.now() - Date.parse(job.job_started_at || 0);
+          if (Number.isFinite(ageMs) && ageMs < 15 * 60 * 1000) {
+            message.ack();
+            continue;
+          }
+          await patchJob(jobId, "running", { job_state: "queued", job_started_at: null, failure_code: null });
+          message.retry({ delaySeconds: 5 });
+          continue;
+        }
+
+        const startedAt = new Date().toISOString();
+        const claimRes = await patchJob(jobId, "queued", { job_state: "running", job_started_at: startedAt, failure_code: null });
+        const claimed = await claimRes.json().catch(() => []);
+        if (!claimRes.ok || !Array.isArray(claimed) || claimed.length !== 1) {
+          message.retry({ delaySeconds: 5 });
+          continue;
+        }
+        await fetch(`${env.SUPABASE_URL}/rest/v1/targets?id=eq.${encodeURIComponent(claimed[0].target_id || job.target_id)}`, { method: "PATCH", headers, body: JSON.stringify({ last_scan_status: "running" }) });
+
+        const response = await worker.fetch(new Request("https://internal.defendml/api/red-team/execute", {
           method: "POST",
           headers: { "content-type": "application/json", "x-scan-job-token": env.SCAN_JOB_INTERNAL_TOKEN },
-          body: JSON.stringify({ jobId, targetId: claim.targetId || job.target_id, leaseToken: claim.token }),
+          body: JSON.stringify({ jobId, targetId: job.target_id }),
         }), env, ctx);
+
+        if (response.ok) {
+          message.ack();
+          continue;
+        }
+        if (response.status >= 400 && response.status < 500) {
+          // Internal handler status, not raw Target output. Confirm terminal
+          // Report persistence before this branch acknowledges the delivery.
+          const code = response.status === 422 ? "INVALID_TARGET" : response.status === 409 ? "TARGET_INACTIVE" : "WORKER_REJECTED";
+          const terminalTargetId = claimed[0].target_id || job.target_id;
+          const matchingTerminal = row => row && typeof row === "object" && !Array.isArray(row) &&
+            row.report_id === jobId && (!terminalTargetId || row.target_id === terminalTargetId) &&
+            ["failed", "completed"].includes(row.job_state);
+          let terminal = null;
+          try {
+            const stopped = await patchJob(jobId, "running", {
+              job_state: "failed", failed_at: new Date().toISOString(), failure_code: code,
+            });
+            if (stopped.ok) {
+              const rows = await stopped.json();
+              if (Array.isArray(rows) && rows.length === 1 && matchingTerminal(rows[0]) &&
+                  rows[0].job_state === "failed" && rows[0].failure_code === code) terminal = rows[0];
+            }
+          } catch (_) { /* An ambiguous commit requires one read-back. */ }
+          if (!terminal) {
+            try {
+              const reread = await fetch(`${env.SUPABASE_URL}/rest/v1/red_team_reports?report_id=eq.${encodeURIComponent(jobId)}&select=report_id,target_id,job_state&limit=1`, { headers });
+              if (reread.ok) {
+                const rows = await reread.json();
+                if (Array.isArray(rows) && rows.length === 1 && matchingTerminal(rows[0])) terminal = rows[0];
+              }
+            } catch (_) { /* UNKNOWN is not terminal confirmation. */ }
+          }
+          if (!terminal) {
+            // Later recent-running ACK/stale-reclaim policies remain unchanged.
+            message.retry({ delaySeconds: 60 });
+            continue;
+          }
+          if (terminal.job_state === "failed" && terminalTargetId) {
+            try {
+              await fetch(`${env.SUPABASE_URL}/rest/v1/targets?id=eq.${encodeURIComponent(terminalTargetId)}`, {
+                method: "PATCH", headers, body: JSON.stringify({ last_scan_status: "failed" }),
+              });
+            } catch (_) { /* Secondary Target failure must not repeat attacks. */ }
+          }
+          message.ack();
+          continue;
+        }
+        if (response.status === 500 && response.headers.get("x-defendml-result-storage") === "rejected-no-retry") {
+          // Response comes from authenticated internal worker.fetch, not the Target.
+          // Suppress execution retries only after verified terminal persistence.
+          // Outages retain the existing bounded fallback and its known limitations.
+          const matchingTerminal = row => row && row.report_id === jobId &&
+            row.target_id === job.target_id && ["failed", "completed"].includes(row.job_state);
+          let terminal = null;
+          try {
+            const stopped = await patchJob(jobId, "running", {
+              job_state: "failed", failed_at: new Date().toISOString(), failure_code: "RESULT_STORAGE_REJECTED",
+            });
+            const rows = await stopped.json().catch(() => null);
+            if (stopped.ok && Array.isArray(rows) && rows.length === 1 &&
+                matchingTerminal(rows[0]) && rows[0].job_state === "failed" &&
+                rows[0].failure_code === "RESULT_STORAGE_REJECTED") terminal = rows[0];
+          } catch (_) { /* An ambiguous commit requires one reread. */ }
+          if (!terminal) {
+            try {
+              const reread = await fetch(`${env.SUPABASE_URL}/rest/v1/red_team_reports?report_id=eq.${encodeURIComponent(jobId)}&select=report_id,target_id,job_state&limit=1`, { headers });
+              const rows = await reread.json().catch(() => null);
+              if (reread.ok && Array.isArray(rows) && rows.length === 1 && matchingTerminal(rows[0])) terminal = rows[0];
+            } catch (_) { /* UNKNOWN is not terminal confirmation. */ }
+          }
+          if (terminal) {
+            if (terminal.job_state === "failed") {
+              try {
+                await fetch(`${env.SUPABASE_URL}/rest/v1/targets?id=eq.${encodeURIComponent(job.target_id)}`, {
+                  method: "PATCH", headers, body: JSON.stringify({ last_scan_status: "failed" }),
+                });
+              } catch (_) { /* Secondary Target failure must not repeat attacks. */ }
+            }
+            message.ack();
+            continue;
+          }
+        }
+        throw new Error("worker_execution_failed");
       } catch (_) {
-        response = null;
+        if (!releaseTargetValidated) {
+          message.retry({ delaySeconds: 60 });
+          continue;
+        }
+        if (message.attempts >= 3) {
+          await patchJob(jobId, "running", { job_state: "failed", failed_at: new Date().toISOString(), failure_code: "WORKER_RETRY_EXHAUSTED" }).catch(() => null);
+          message.ack();
+        } else {
+          await patchJob(jobId, "running", { job_state: "queued", job_started_at: null, failure_code: null }).catch(() => null);
+          message.retry({ delaySeconds: Math.min(60, 15 * message.attempts) });
+        }
       }
-
-      const code = failureCodeFor(response);
-      if (code) await failScanJob(cfg, jobId, claim.token, code);
-      if (response?.headers.get(SCAN_JOB_HEADER) === "marker-unconfirmed") {
-        // Design 4.3: an ambiguous marker is never released by its holder; the lease
-        // expires and recovery reads the durable marker.
-        message.retry({ delaySeconds: busyRetryDelaySeconds(claim.leaseExpiresAt) });
-        continue;
-      }
-
-      // Settle from the durable row; acknowledge only a terminal job.
-      const after = await readScanJob(cfg, jobId, "report_id,job_state,lease_token,lease_expires_at");
-      if (after === undefined) {
-        message.retry({ delaySeconds: busyRetryDelaySeconds(claim.leaseExpiresAt) });
-        continue;
-      }
-      if (!after || after.job_state === "completed" || after.job_state === "failed") {
-        message.ack();
-        continue;
-      }
-      if (after.job_state === "queued") {
-        message.retry({ delaySeconds: 5 });
-        continue;
-      }
-      if (after.lease_token !== claim.token) {
-        message.retry({ delaySeconds: busyRetryDelaySeconds(after.lease_expires_at) });
-        continue;
-      }
-      // The execution ended without settling its job: release it before traffic,
-      // otherwise end it EXECUTION_INTERRUPTED. Never re-run after traffic (owner P1).
-      afterRecovery(message, await recoverScanJob(cfg, jobId, claim.token, true), claim.leaseExpiresAt);
     }
-  },
-
-  // Sweeper (queue recovery design 4.6): every 5 minutes, bounded and fair. Recovers
-  // expired leases, re-sends aged queued jobs within the dispatch budget, then ends
-  // them DISPATCH_LOST. Never executes a scan. Honors SCAN_RELEASE_HOLD.
-  async scheduled(controller, env, ctx) {
-    await runScanJobSweep(env);
   },
 };
 

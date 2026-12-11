@@ -34,9 +34,11 @@ max_batch_timeout = 1
 max_retries = 3
 dead_letter_queue = "defendml-scan-jobs-dlq"
 
-# Queue recovery sweeper (step 1): expired leases, aged queued jobs, DISPATCH_LOST.
+# Queue recovery step 1 rollback: remove the step-1 sweeper cron. Wrangler writes cron
+# schedules only when the config lists them, so omitting this block would leave the
+# step-1 cron firing at a Worker with no scheduled() handler. An empty list deletes it.
 [triggers]
-crons = ["*/5 * * * *"]
+crons = []
 
 # Default Variables
 [vars]

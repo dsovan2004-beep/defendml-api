@@ -8,7 +8,7 @@ const appDispatch = fs.readFileSync("/Users/dustinsovan/DefendML-Code/.claude/wo
 const statusSource = fs.readFileSync("/Users/dustinsovan/DefendML-Code/.claude/worktrees/focused-bhabha-63a923/functions/api/scan-jobs/[id].ts", "utf8");
 const uiSource = fs.readFileSync("/Users/dustinsovan/DefendML-Code/.claude/worktrees/focused-bhabha-63a923/src/pages/admin/targets.tsx", "utf8");
 
-test("1 authorized dispatch admits the queued job before enqueue", () => assert.match(source, /admitScanJob\(jobCfg[\s\S]*sendScanJob\(jobCfg, env\.SCAN_JOBS, jobId, 0\)/));
+test("1 authorized dispatch persists a queued report before enqueue", () => assert.match(source, /job_state: "queued"[\s\S]*SCAN_JOBS\.send/));
 test("2 dispatch returns 202", () => assert.match(source, /job_id: jobId, state: "queued" }, 202/));
 test("3 unauthenticated dispatch is rejected", () => assert.match(source, /const auth = await verifyJWT\(serviceKey\);[\s\S]*if \(!auth\.ok\)/));
 test("4 cross-tenant dispatch is rejected", () => assert.match(source, /organization_members\?user_id=[\s\S]*error: "forbidden"/));
@@ -25,9 +25,8 @@ test("5 caller-bound grant is consumed successfully before enqueue", () => {
   const consume = dispatch.indexOf('/rpc/consume_attack_authorization_grant');
   const unavailable = dispatch.indexOf('if (!consumeRes.ok)');
   const denied = dispatch.indexOf('if (consumed !== true)');
-  const admission = dispatch.indexOf('admitScanJob(');
-  const enqueue = dispatch.indexOf('sendScanJob(');
-  assert.ok(consume > 0 && consume < unavailable && unavailable < denied && denied < admission && admission < enqueue);
+  const enqueue = dispatch.indexOf('env.SCAN_JOBS.send(');
+  assert.ok(consume > 0 && consume < unavailable && unavailable < denied && denied < enqueue);
   assert.match(dispatch, /if \(!consumeRes\.ok\) return .*authorization_verification_unavailable.*503/);
   assert.match(dispatch, /if \(consumed !== true\) return .*authorization_grant_invalid.*403/);
 });
@@ -41,13 +40,8 @@ test("10 terminal states reject restart", () => {
 });
 test("11 duplicate delivery skips active or terminal jobs", () => assert.match(source, /job_state === "completed" \|\| job\.job_state === "failed"[\s\S]*message\.ack/));
 test("12 completed job is not rerun", () => assert.equal(canTransitionScanJob("completed", "queued"), false));
-test("13 duplicate browser submission reuses active job", () => assert.match(source, /admitted\.outcome === "existing"[\s\S]*job_id: admitted\.reportId/));
-// Queue recovery step 1: at most one attempt per job sends traffic and rows exist only after its
-// traffic marker, so the pre-scan DELETE is gone; rows carry the lease token instead.
-test("14 job result rows carry the lease token; no pre-scan deletion", () => {
-  assert.match(source, /JSON\.stringify\(stampRows\(persistedResults\)\)/);
-  assert.doesNotMatch(source, /red_team_results\?report_uuid=eq[\s\S]{0,200}method: "DELETE"/);
-});
+test("13 duplicate browser submission reuses active job", () => assert.match(source, /active\[0\][\s\S]*job_id: active\[0\]\.report_id/));
+test("14 retry removes partial result rows", () => assert.match(source, /red_team_results\?report_uuid=eq[\s\S]*method: "DELETE"/));
 test("15 retries reset running to queued safely", () => assert.equal(canTransitionScanJob("running", "queued"), true));
 test("16 status endpoint checks tenant access", () => assert.match(statusSource, /!canAccessOrg\(auth, job\.organization_id\)[\s\S]*Scan job not found/));
 test("17 UI restores state from status list", () => assert.match(uiSource, /fetch\('\/api\/scan-jobs'/));
@@ -60,7 +54,7 @@ test("19 exact-value redaction remains effective", () => {
   assert.equal(redactTargetSecrets(`prefix ${hidden} suffix`, [hidden]).includes(hidden), false);
 });
 test("20 persisted failure codes are allowlisted constants", () => {
-  for (const code of ["INVALID_TARGET", "TARGET_INACTIVE", "WORKER_REJECTED", "RESULT_STORAGE_REJECTED"]) assert.match(source, new RegExp(`"${code}"`));
+  for (const code of ["DISPATCH_UNAVAILABLE", "INVALID_TARGET", "WORKER_REJECTED", "WORKER_RETRY_EXHAUSTED"]) assert.match(source, new RegExp(code));
   assert.doesNotMatch(source, /failure_code:\s*(?:e|error|String\()/);
 });
 test("21 UI does not fabricate percentage progress", () => assert.doesNotMatch(uiSource, /scanProgress/));
