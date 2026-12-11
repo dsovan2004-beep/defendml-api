@@ -145,9 +145,10 @@ test('actual MCP persistence branch fails closed on HTTP rejection or thrown wri
  const start=source.indexOf('          try {',source.indexOf('const mcpRow = await runMcpResourceScopeScan'));
  const end=source.indexOf('          const blocked =',start);
  assert.ok(start>0&&end>start);
- const run=new (Object.getPrototypeOf(async function(){}).constructor)('fetch','SB_URL','sbHeaders','mcpRow','withCORS','json','request','report','sanitizeTargetError','console',source.slice(start,end)+"return 'write_ok';");
- const invoke=fetcher=>run(fetcher,'https://owned.invalid',{}, {decision:'ERROR'},x=>x,(b,s)=>Response.json(b,{status:s}),new Request('https://owned.invalid'),{id:'synthetic'},()=> 'sanitized',{error(){}});
- assert.equal(await invoke(async()=>new Response(null,{status:201})),'write_ok');
+ const run=new (Object.getPrototypeOf(async function(){}).constructor)('fetch','SB_URL','sbHeaders','mcpRow','withCORS','json','request','report','sanitizeTargetError','console','stampRows',source.slice(start,end)+"return 'write_ok';");
+ const invoke=fetcher=>run(fetcher,'https://owned.invalid',{}, {decision:'ERROR'},x=>x,(b,s)=>Response.json(b,{status:s}),new Request('https://owned.invalid'),{id:'synthetic'},()=> 'sanitized',{error(){}},rows=>rows.map(r=>({...r,lease_token:'synthetic-lease'})));
+ let seen; assert.equal(await invoke(async(_u,init)=>{seen=JSON.parse(init.body);return new Response(null,{status:201});}),'write_ok');
+ assert.equal(seen[0].lease_token,'synthetic-lease','the stored row carries the writer lease token');
  for(const fetcher of [async()=>new Response(null,{status:400}),async()=>{throw Error('synthetic write failure');}]){
   const result=await invoke(fetcher);assert.equal(result.status,500);assert.deepEqual(await result.json(),{success:false,error:'mcp_result_write_failed'});
  }

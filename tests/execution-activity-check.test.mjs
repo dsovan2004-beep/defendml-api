@@ -23,5 +23,5 @@ test('execute refuses an inactive Target before any interface runner runs', () =
 });
 
 test('the queue consumer records a refused inactive Target as TARGET_INACTIVE', () => {
-  assert.match(worker, /response\.status === 409 \? "TARGET_INACTIVE"/);
+  assert.match(worker, /if \(response\.status === 409\) return "TARGET_INACTIVE"/);
 });
