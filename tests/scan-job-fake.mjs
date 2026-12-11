@@ -19,7 +19,7 @@ export function createJobDatabase({
 } = {}) {
   const clock = { now };
   const jobs = new Map();
-  const targets = new Map([[targetId, { id: targetId, status: 'queued', status_job_seq: 1, total_scans: totalScans, last_report_id: null }]]);
+  const targets = new Map([[targetId, { id: targetId, status: 'pending', status_job_seq: 1, total_scans: totalScans, last_report_id: null }]]);
   const results = [];
   const memoryRows = new Map(memory.map((m) => [`${m.target_id}|${m.category}`, structuredClone(m)]));
   const requests = [];
@@ -43,7 +43,10 @@ export function createJobDatabase({
 
   const leaseValid = (j, token) => j && j.job_state === 'running' && token && j.lease_token === token
     && j.lease_expires_at != null && j.lease_expires_at > clock.now;
+  // targets.last_scan_status CHECK (docs/SPRINT.md Fix #264): any other value fails the RPC.
+  const TARGET_STATUSES = ['pending', 'running', 'failed', 'completed'];
   const setTarget = (j, status, countScan) => {
+    if (!TARGET_STATUSES.includes(status)) throw Object.assign(Error('targets_last_scan_status_check'), { status: 400 });
     const t = targets.get(j.target_id);
     if (!t || t.status_job_seq > j.admission_seq) return false;
     t.status = status; t.status_job_seq = j.admission_seq;
@@ -67,13 +70,14 @@ export function createJobDatabase({
       const j = newJob(a.p_report_id, { id: crypto.randomUUID(), organization_id: a.p_organization_id,
         requested_by: a.p_requested_by, target: a.p_target_url, custom_objective: a.p_custom_objective || null,
         authorization_grant_id: a.p_authorization_grant_id, dispatch_key: a.p_dispatch_key });
-      const t = targets.get(a.p_target_id); t.status = 'queued'; t.status_job_seq = j.admission_seq;
+      const t = targets.get(a.p_target_id); t.status = 'pending'; t.status_job_seq = j.admission_seq;
       return [{ outcome: 'created', report_id: j.report_id, job_state: 'queued' }];
     },
     scan_job_reserve_dispatch(a) {
       const j = jobs.get(a.p_report_id);
-      if (!j || j.job_state !== 'queued' || j.dispatch_attempts !== a.p_expected_attempts) return false;
-      j.dispatch_attempts += 1; j.last_dispatched_at = clock.now; return true;
+      if (!j || j.job_state !== 'queued' || j.dispatch_attempts !== a.p_expected_attempts) return 'stale';
+      if (a.p_dispatch_budget == null || j.dispatch_attempts >= a.p_dispatch_budget) return 'exhausted';
+      j.dispatch_attempts += 1; j.last_dispatched_at = clock.now; return 'reserved';
     },
     scan_job_claim(a) {
       const j = jobs.get(a.p_report_id);
@@ -111,7 +115,7 @@ export function createJobDatabase({
       if (!a.p_voluntary && j.lease_expires_at > clock.now) return [{ outcome: 'live', job_state: 'running' }];
       if (j.traffic_started_at == null && j.execution_attempts < a.p_attempt_budget) {
         Object.assign(j, { job_state: 'queued', lease_token: null, lease_expires_at: null, job_started_at: null });
-        setTarget(j, 'queued', false);
+        setTarget(j, 'pending', false);
         return [{ outcome: 'released', job_state: 'queued', failure_code: null }];
       }
       terminate(j, j.traffic_started_at == null ? 'EXECUTION_ATTEMPTS_EXHAUSTED' : 'EXECUTION_INTERRUPTED');
@@ -137,7 +141,10 @@ export function createJobDatabase({
     },
     scan_job_sweep_candidates(a) {
       const due = [];
+      const exempt = new Set((a.p_hold_exempt || []).map((x) => String(x).toLowerCase()));
       for (const j of jobs.values()) {
+        // Held Targets are excluded before ranking; an unknown hold state counts as held.
+        if (a.p_hold !== false && !exempt.has(String(j.target_id).toLowerCase())) continue;
         if (j.job_state === 'running' && j.lease_expires_at <= clock.now) {
           due.push({ kind: 'expired_lease', report_id: j.report_id, target_id: j.target_id, organization_id: j.organization_id,
             lease_token: j.lease_token, dispatch_attempts: j.dispatch_attempts, due_since: j.lease_expires_at });

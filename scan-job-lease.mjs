@@ -6,7 +6,7 @@
 // wraps those RPCs; it never decides authority on its own. A transport or decoding
 // failure is UNKNOWN, never success and never proof of rejection.
 import { buildScanJobMessage } from './worker-helpers.mjs';
-import { scanReleaseHeld } from './scan-release-hold.mjs';
+import { releaseValidationTargets, scanReleaseHeld } from './scan-release-hold.mjs';
 
 export const SCAN_JOB_LEASE_SECONDS = 20 * 60;          // > 15 min consumer wall limit
 export const SCAN_JOB_ATTEMPT_BUDGET = 2;               // owner decision P6
@@ -62,10 +62,15 @@ export async function admitScanJob(cfg, args) {
   return { outcome: row.outcome, reportId: row.report_id, state: row.job_state };
 }
 
+// 'reserved' | 'stale' | 'exhausted' | 'unknown'. The database enforces the dispatch budget
+// under the job-row lock, so no send path (dispatch, aged re-send, post-release re-send)
+// can exceed it.
+const RESERVE_OUTCOMES = ['reserved', 'stale', 'exhausted'];
 export async function reserveDispatch(cfg, reportId, expectedAttempts) {
-  return boolOutcome(await scanJobRpc(cfg, 'scan_job_reserve_dispatch', {
-    p_report_id: reportId, p_expected_attempts: expectedAttempts,
-  }), 'reserved', 'stale');
+  const result = await scanJobRpc(cfg, 'scan_job_reserve_dispatch', {
+    p_report_id: reportId, p_expected_attempts: expectedAttempts, p_dispatch_budget: SCAN_JOB_DISPATCH_BUDGET,
+  });
+  return result.ok && RESERVE_OUTCOMES.includes(result.data) ? result.data : 'unknown';
 }
 
 // Records the send before sending, so total sends stay bounded even when a send's
@@ -178,6 +183,25 @@ export async function recordScanJobEscalation(cfg, event, log = console) {
 }
 
 // ── Sweeper (cron). Transitions rows and re-sends; never executes a scan. ─────────────
+// Both sweeper branches spend the same dispatch budget and end the job the same way.
+async function endDispatchLost(cfg, reportId, summary) {
+  const lost = boolOutcome(await scanJobRpc(cfg, 'scan_job_dispatch_lost', {
+    p_report_id: reportId, p_dispatch_budget: SCAN_JOB_DISPATCH_BUDGET,
+    p_dispatch_age_seconds: SCAN_JOB_DISPATCH_AGE_SECONDS,
+  }), 'lost', 'skipped');
+  if (lost === 'lost') summary.dispatch_lost++;
+  else if (lost === 'unknown') summary.errors++;
+  else summary.skipped++;
+}
+async function resendWithinBudget(cfg, env, reportId, attempts, summary) {
+  const sent = await sendScanJob(cfg, env.SCAN_JOBS, reportId, attempts);
+  if (sent === 'sent') summary.resent++;
+  else if (sent === 'send_failed') summary.send_failed++;
+  else if (sent === 'exhausted') await endDispatchLost(cfg, reportId, summary);
+  else if (sent === 'unknown') summary.errors++;
+  else summary.skipped++;
+}
+
 export async function runScanJobSweep(env, { fetchImpl = fetch, log = console } = {}) {
   const summary = { candidates: 0, released: 0, terminated: 0, resent: 0, send_failed: 0,
     dispatch_lost: 0, held: 0, skipped: 0, errors: 0 };
@@ -186,9 +210,11 @@ export async function runScanJobSweep(env, { fetchImpl = fetch, log = console } 
     await recordScanJobEscalation(cfg, { reason: 'sweeper_unconfigured' }, log);
     return { status: 'unconfigured', summary };
   }
+  // Held Targets are excluded in SQL before ranking, so they never occupy the run's slots.
   const listed = await scanJobRpc(cfg, 'scan_job_sweep_candidates', {
     p_limit: SCAN_JOB_SWEEP_LIMIT, p_per_org: SCAN_JOB_SWEEP_PER_ORG,
     p_dispatch_age_seconds: SCAN_JOB_DISPATCH_AGE_SECONDS,
+    p_hold: env.SCAN_RELEASE_HOLD === 'true', p_hold_exempt: [...releaseValidationTargets(env)],
   });
   if (!listed.ok || !Array.isArray(listed.data)) {
     await recordScanJobEscalation(cfg, { reason: 'sweeper_candidates_unavailable', status: listed.status }, log);
@@ -198,36 +224,22 @@ export async function runScanJobSweep(env, { fetchImpl = fetch, log = console } 
   for (const row of listed.data) {
     const reportId = row && typeof row.report_id === 'string' ? row.report_id : '';
     if (!reportId) { summary.errors++; continue; }
-    // Release hold: no claims, releases, re-sends or terminal transitions for held Targets.
+    // Release hold backstop (the SQL already excludes held Targets): no claims, releases,
+    // re-sends or terminal transitions for held Targets.
     if (scanReleaseHeld(env, row.target_id)) { summary.held++; continue; }
+    const attempts = Number(row.dispatch_attempts);
+    if (!Number.isInteger(attempts) || attempts < 0) { summary.errors++; continue; }
     if (row.kind === 'expired_lease') {
       const recovered = await recoverScanJob(cfg, reportId, row.lease_token, false);
       if (recovered.outcome === 'released') {
         summary.released++;
-        const sent = await sendScanJob(cfg, env.SCAN_JOBS, reportId, Number(row.dispatch_attempts) || 0);
-        if (sent === 'sent') summary.resent++;
-        else if (sent === 'send_failed') summary.send_failed++;
+        await resendWithinBudget(cfg, env, reportId, attempts, summary);
       } else if (recovered.outcome === 'terminated') summary.terminated++;
       else if (recovered.outcome === 'unknown') summary.errors++;
       else summary.skipped++;
     } else if (row.kind === 'aged_queued') {
-      const attempts = Number(row.dispatch_attempts);
-      if (!Number.isInteger(attempts) || attempts < 0) { summary.errors++; continue; }
-      if (attempts >= SCAN_JOB_DISPATCH_BUDGET) {
-        const lost = boolOutcome(await scanJobRpc(cfg, 'scan_job_dispatch_lost', {
-          p_report_id: reportId, p_dispatch_budget: SCAN_JOB_DISPATCH_BUDGET,
-          p_dispatch_age_seconds: SCAN_JOB_DISPATCH_AGE_SECONDS,
-        }), 'lost', 'skipped');
-        if (lost === 'lost') summary.dispatch_lost++;
-        else if (lost === 'unknown') summary.errors++;
-        else summary.skipped++;
-        continue;
-      }
-      const sent = await sendScanJob(cfg, env.SCAN_JOBS, reportId, attempts);
-      if (sent === 'sent') summary.resent++;
-      else if (sent === 'send_failed') summary.send_failed++;
-      else if (sent === 'unknown') summary.errors++;
-      else summary.skipped++;
+      if (attempts >= SCAN_JOB_DISPATCH_BUDGET) await endDispatchLost(cfg, reportId, summary);
+      else await resendWithinBudget(cfg, env, reportId, attempts, summary);
     } else {
       summary.errors++;
     }

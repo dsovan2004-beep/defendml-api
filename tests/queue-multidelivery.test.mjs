@@ -150,7 +150,7 @@ test('expired lease before traffic: released and re-claimed through the normal c
   db.clock.now += 21 * MIN;
   const r = await deliver(db);
   assert.deepEqual([r.ack, r.retry, r.delays, r.executions], [0, 1, [5], 0], 'recovery never executes');
-  assert.deepEqual([db.job().job_state, db.job().lease_token, db.target().status], ['queued', null, 'queued']);
+  assert.deepEqual([db.job().job_state, db.job().lease_token, db.target().status], ['queued', null, 'pending']);
   const next = await deliver(db, { attempts: 2, handler: finalizeOk(db) });
   assert.deepEqual([next.ack, next.executions, db.job().execution_attempts, db.job().job_state], [1, 1, 2, 'completed']);
 });

@@ -53,7 +53,7 @@ test('dispatch: grant consumed, then one admission transaction, then a recorded 
   assert.equal(admit.p_target_url, 'https://target.example.invalid/chat');
   assert.deepEqual(db.sends, [{ jobId: json.job_id }]);
   const job = db.job(json.job_id);
-  assert.deepEqual([job.job_state, job.dispatch_attempts, db.target().status, db.target().status_job_seq], ['queued', 1, 'queued', job.admission_seq]);
+  assert.deepEqual([job.job_state, job.dispatch_attempts, db.target().status, db.target().status_job_seq], ['queued', 1, 'pending', job.admission_seq]);
   assert.deepEqual(db.directWrites(), []);
 });
 

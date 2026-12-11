@@ -23,12 +23,12 @@ const escalations = (log) => log.lines.filter(([kind, x]) => kind === 'error' &&
 test('bounded, fair candidate query: 25 per run, 3 per organization, 10-minute dispatch age', async () => {
   const db = createJobDatabase({ jobId: JOB });
   await sweep(db);
-  assert.deepEqual(db.rpcCalls('scan_job_sweep_candidates')[0].body, { p_limit: 25, p_per_org: 3, p_dispatch_age_seconds: 600 });
+  assert.deepEqual(db.rpcCalls('scan_job_sweep_candidates')[0].body, { p_limit: 25, p_per_org: 3, p_dispatch_age_seconds: 600, p_hold: false, p_hold_exempt: [] });
 });
 
 test('expired lease before traffic: released and re-sent once', async () => {
   const db = createJobDatabase({ jobId: JOB });
-  db.rpc.scan_job_reserve_dispatch({ p_report_id: JOB, p_expected_attempts: 0 });
+  assert.equal(db.rpc.scan_job_reserve_dispatch({ p_report_id: JOB, p_expected_attempts: 0, p_dispatch_budget: SCAN_JOB_DISPATCH_BUDGET }), 'reserved');
   db.claimNow();
   db.clock.now += 21 * MIN;
   const { summary } = await sweep(db);
@@ -84,15 +84,57 @@ test('a failed re-send still counts toward the budget and raises the failure sig
   assert.equal(db.audit[0].category, 'scan_job_queue');
 });
 
-test('release hold: held Targets are skipped (no recovery, re-send or DISPATCH_LOST)', async () => {
+test('release hold: held Targets are excluded (no recovery, re-send or DISPATCH_LOST)', async () => {
   const db = createJobDatabase({ jobId: JOB });
   db.claimNow(); db.markTrafficNow();
   db.clock.now += 21 * MIN;
   const held = await sweep(db, { SCAN_RELEASE_HOLD: 'true' });
-  assert.equal(held.summary.held, 1);
+  assert.deepEqual(db.rpcCalls('scan_job_sweep_candidates')[0].body, { p_limit: 25, p_per_org: 3, p_dispatch_age_seconds: 600, p_hold: true, p_hold_exempt: [] });
+  assert.equal(held.summary.candidates, 0);
   assert.equal(db.job().job_state, 'running');
   const allowed = await sweep(db, { SCAN_RELEASE_HOLD: 'true', SCAN_RELEASE_QA_TARGETS: db.job().target_id });
+  assert.deepEqual(db.rpcCalls('scan_job_sweep_candidates')[1].body.p_hold_exempt, [db.job().target_id]);
   assert.equal(allowed.summary.terminated, 1);
+});
+
+test('release hold backstop: a held row returned anyway is still skipped by the Worker', async () => {
+  const db = createJobDatabase({ jobId: JOB });
+  db.claimNow(); db.markTrafficNow();
+  db.clock.now += 21 * MIN;
+  db.inject.scan_job_sweep_candidates = ({ body }) => Response.json(db.rpc.scan_job_sweep_candidates({ ...body, p_hold: false }));
+  const out = await sweep(db, { SCAN_RELEASE_HOLD: 'true' });
+  assert.deepEqual([out.summary.candidates, out.summary.held, db.job().job_state], [1, 1, 'running']);
+});
+
+test('held jobs never starve a later exempt job in the same organization (repeated sweeps)', async () => {
+  const db = createJobDatabase({});
+  const org = crypto.randomUUID();
+  const held = [0, 1, 2].map((i) => db.newJob(`40000000-0000-4000-8000-0000000003${i}0`,
+    { id: crypto.randomUUID(), organization_id: org, target_id: crypto.randomUUID(), queued_at: db.clock.now - (40 - i) * MIN }));
+  const exemptTarget = crypto.randomUUID();
+  const exempt = db.newJob('40000000-0000-4000-8000-000000000399', { id: crypto.randomUUID(), organization_id: org, target_id: exemptTarget });
+  const env = { SCAN_RELEASE_HOLD: 'true', SCAN_RELEASE_QA_TARGETS: exemptTarget };
+  for (let run = 1; run <= 2; run++) {
+    db.clock.now += 11 * MIN;
+    const { summary } = await sweep(db, env);
+    assert.deepEqual([summary.candidates, summary.resent, summary.held], [1, 1, 0], `run ${run}`);
+  }
+  assert.equal(exempt.dispatch_attempts, 2);
+  assert.deepEqual(held.map((j) => j.dispatch_attempts), [0, 0, 0]);
+  assert.deepEqual(db.sends, [{ jobId: exempt.report_id }, { jobId: exempt.report_id }]);
+});
+
+test('expired lease at the dispatch budget: released but never sent a sixth time; DISPATCH_LOST', async () => {
+  const db = createJobDatabase({});
+  const id = '40000000-0000-4000-8000-000000000033';
+  db.newJob(id, { id: crypto.randomUUID(), dispatch_attempts: SCAN_JOB_DISPATCH_BUDGET, last_dispatched_at: db.clock.now });
+  db.claimNow(id);
+  db.clock.now += 21 * MIN;
+  const { summary, log } = await sweep(db);
+  assert.deepEqual([summary.released, summary.resent, summary.dispatch_lost], [1, 0, 1]);
+  assert.deepEqual([db.sends.length, db.job(id).dispatch_attempts], [0, SCAN_JOB_DISPATCH_BUDGET]);
+  assert.deepEqual([db.job(id).job_state, db.job(id).failure_code, db.target().status], ['failed', 'DISPATCH_LOST', 'failed']);
+  assert.ok(escalations(log).some((e) => e.dispatch_lost === 1));
 });
 
 test('candidate query failure raises the escalation signal and changes nothing', async () => {
