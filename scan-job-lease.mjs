@@ -24,7 +24,10 @@ export function scanJobConfig(env, fetchImpl = fetch) {
   if (!env.SUPABASE_URL || !serviceKey) return null;
   return {
     url: env.SUPABASE_URL,
-    fetchImpl,
+    // Callers use cfg.fetchImpl(...). The Workers runtime throws "Illegal invocation" when
+    // its fetch runs with `this` bound to another object (here, cfg), and Node does not, so
+    // the tests never saw it. Wrap it: the platform fetch is always called plainly.
+    fetchImpl: (...args) => fetchImpl(...args),
     headers: { 'content-type': 'application/json', apikey: serviceKey, authorization: `Bearer ${serviceKey}` },
   };
 }
