@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "build": {
+    "schema": 1,
+    "service": "defendml-api",
+    "sourceCommit": "4f4aa7d3f8a3f7058446d52e2f0109d0975c6c5a",
+    "workerSourceSHA256": "07f23fdf2df0e4cb491391824e850e6c38d2db55f072553f41dbb474800b307f",
+    "lockSHA256": "12a129cd7207b0c68d4644627a1c4b82a946cdf6c8f3c40b718c66d49149fee4",
+    "toolchain": {
+      "node": "25.8.1",
+      "npm": "11.11.0",
+      "wrangler": "4.111.0",
+      "esbuild": "0.28.1"
+    },
+    "runtime": {
+      "compatibilityDate": "2025-01-01",
+      "compatibilityFlags": [
+        "global_fetch_strictly_public"
+      ]
+    },
+    "buildCommand": "npm run provenance:build",
+    "buildOptions": {
+      "entryPoints": [
+        "worker.js"
+      ],
+      "bundle": true,
+      "write": false,
+      "format": "esm",
+      "target": "es2022",
+      "keepNames": true,
+      "sourcemap": "linked",
+      "outfile": "dist/worker.js"
+    },
+    "artifact": {
+      "file": "worker.js",
+      "bytes": 277906,
+      "sha256": "52de175cfe8702bb8d338dd7a99777b2c171b65bf0a26405ff0e4f8bdf3c2055"
+    }
+  },
+  "deployment": {
+    "versionId": "9ff7068e-29a9-446d-b3e3-72fa8c2b2052",
+    "deploymentId": "d5d84eab-01cd-4bed-810c-57e87ee91150",
+    "deployedAt": "2026-12-29T19:06:16.310143Z",
+    "operator": "Claude-Code",
+    "kind": "code",
+    "previousVersionId": "30ae812d-1450-4da6-b0e9-42d06f514ef6",
+    "artifactSHA256": "52de175cfe8702bb8d338dd7a99777b2c171b65bf0a26405ff0e4f8bdf3c2055",
+    "compatibilityDate": "2025-01-01",
+    "compatibilityFlags": [
+      "global_fetch_strictly_public"
+    ],
+    "trafficPercent": 100
+  },
+  "verification": {
+    "verifiedAt": "2026-12-29T19:08:10.214Z",
+    "workerRootHTTP": 200,
+    "method": "Authenticated Cloudflare active-version metadata and independently hashed deployed module; operator-attested observation",
+    "scope": "Code artifact and public runtime metadata only; secret values are neither inspected nor certified"
+  }
+}
