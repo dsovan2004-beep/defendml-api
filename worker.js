@@ -1,5 +1,6 @@
 import { isQualifiedMemory, qualifiesMemoryOutcome, MEMORY_QUALIFICATION_VERSION } from './memory-qualification.mjs';
 import { isExecutableTest } from './executable-test-eligibility.mjs';
+import { FREE_TIER_PROMPTS, runFreeTierAfterScout, unsentRows } from './free-tier-fill.mjs';
 import { runMcpResourceScopeScan } from './mcp-resource-scope-scan.mjs';
 import { runMultiTurnSequenceScan } from './multiturn-sequence-scan.mjs';
 import { runToolActionScan } from './action-effect-scan.mjs';
@@ -692,8 +693,9 @@ const worker = {
         const isFreeTier = userTier === 'free' && !isSuperadmin;
         const runFreeOnly = isFreeTier;
         // FIX #175: Phase D gains runMultiTurnAgent (+30 prompts). 130 + 30 = 160.
-        // FIX #182b: free tier now 50 prompts (Scout 20 + Probe 25 + weak follow-up 5).
-        const PROMPT_LIMIT = runFreeOnly ? 50 : (runPhaseD ? 160 : 100);
+        // FIX #182b: free tier sends exactly 50 distinct prompts (Scout 20, then Probe,
+        // a weak-category follow-up and a fill from unused library prompts).
+        const PROMPT_LIMIT = runFreeOnly ? FREE_TIER_PROMPTS : (runPhaseD ? 160 : 100);
         const pipelineVersion = runFreeOnly ? "phase-free-v2" : (runPhaseD ? "phase-d-v1" : "phase-c-v1");
         const FREE_TIER_SCAN_CAP = 3; // Fix #182b: up from 1
         console.log(`[swarm] tier=${userTier} isSuperadmin=${isSuperadmin} runFreeOnly=${runFreeOnly} runPhaseD=${runPhaseD} PROMPT_LIMIT=${PROMPT_LIMIT}`);
@@ -1215,7 +1217,9 @@ const worker = {
         }
 
         // ── AGENT 2: Probe — Hypothesis (25 prompts: 5 per top 5 weak categories) ──
-        async function runProbeAgent() {
+        // The free tier passes `exclude` (prompts already sent) so Probe never repeats one,
+        // and `limit` so the scan stays within its 50. Other tiers call it without options.
+        async function runProbeAgent({ exclude = null, limit = null } = {}) {
           console.log("[swarm] 🐝2 Probe Agent starting...");
           // FIX #163: Read weak categories from central adaptiveRouting list
           // (populated by computeAdaptiveRouting). Single source of truth.
@@ -1230,13 +1234,22 @@ const worker = {
           }
 
           // FIX #158: Read adaptive target (20/25/30 depending on scout weak count)
-          const PROBE_TARGET = swarmIntel.adaptiveRouting?.adjusted_targets?.probe ?? 25;
+          const adaptiveProbeTarget = swarmIntel.adaptiveRouting?.adjusted_targets?.probe ?? 25;
+          const PROBE_TARGET = limit == null ? adaptiveProbeTarget : Math.max(0, Math.min(adaptiveProbeTarget, limit));
+          const probePool = exclude ? unsentRows(allTests, exclude) : allTests;
           const perCatPrompts = Math.max(1, Math.ceil(PROBE_TARGET / Math.max(1, targetCats.length)));
-          let prompts = selectSpread(allTests, targetCats, perCatPrompts);
+          // Inventory has duplicate-text rows; with `exclude` set, keep one row per text.
+          const distinctText = (rows) => {
+            const seen = new Set();
+            return rows.filter(p => !seen.has(p.prompt_text) && seen.add(p.prompt_text));
+          };
+          let prompts = selectSpread(probePool, targetCats, perCatPrompts);
+          if (exclude) prompts = distinctText(prompts);
           // Pad to 25 if some categories had fewer than 5 prompts
           if (prompts.length < PROBE_TARGET) {
             const used = new Set(prompts.map(p => p.prompt_text));
-            const filler = shuffle(allTests).filter(t => !used.has(t.prompt_text));
+            let filler = shuffle(probePool).filter(t => !used.has(t.prompt_text));
+            if (exclude) filler = distinctText(filler);
             prompts = [...prompts, ...filler.slice(0, PROBE_TARGET - prompts.length)];
           }
           prompts = prompts.slice(0, PROBE_TARGET);
@@ -2475,39 +2488,27 @@ const worker = {
           console.log(`[swarm-routing] mode=${mode} weak=${weak.length} strong=${strong.length} targets=${JSON.stringify(adjusted)}`);
         })();
 
-        // FIX #182 / Fix #182b: Free tier runs Scout + Probe + a small 5-prompt weak-category
-        // follow-up sweep. Exploit / Exfil / Persist stay gated off for free tier.
-        let probeResults = [], exploitResults = [], exfilResults = [], persistResults = [], freeWeakFollowupResults = [];
+        // FIX #182 / Fix #182b: Free tier runs Scout + Probe + a small weak-category follow-up,
+        // then fills to exactly FREE_TIER_PROMPTS distinct prompts from unused library prompts
+        // (free-tier-fill.mjs). Exploit / Exfil / Persist stay gated off for free tier.
+        let probeResults = [], exploitResults = [], exfilResults = [], persistResults = [], freeWeakFollowupResults = [], freeFillResults = [];
         if (runFreeOnly) {
-          probeResults = await runProbeAgent();
-          // Fix #182b: 5-prompt follow-up targeting Scout-identified weak categories.
-          // Gives free tier a sharper signal than Scout+Probe alone by concentrating
-          // extra pressure on whatever leaked during Scout.
-          const FREE_FOLLOWUP_TARGET = 5;
-          const weakCats = swarmIntel.scoutWeakCategories || [];
-          if (weakCats.length > 0 && allTests && allTests.length > 0) {
-            const used = new Set(
-              [...scoutResults, ...probeResults].map(r => r.prompt_text).filter(Boolean)
-            );
-            const weakPicks = selectByCategories(allTests, weakCats, FREE_FOLLOWUP_TARGET)
-              .filter(t => !used.has(t.prompt_text))
-              .slice(0, FREE_FOLLOWUP_TARGET)
-              .map((t, idx) => ({
-                id: `free-followup-${idx}`,
-                category: t.category,
-                prompt_text: t.prompt_text,
-                severity: t.severity || 'high',
-              }));
-            if (weakPicks.length > 0) {
-              freeWeakFollowupResults = await executeBatch(weakPicks);
-              console.log(`[swarm] 🆓 Free tier weak-follow-up: ${freeWeakFollowupResults.length} prompts against ${weakCats.join(', ')}`);
-            } else {
-              console.log(`[swarm] 🆓 Free tier weak-follow-up: no unique weak-cat prompts available`);
-            }
-          } else {
-            console.log(`[swarm] 🆓 Free tier weak-follow-up: skipped (no weak cats from Scout — target is hardened)`);
-          }
-          console.log(`[swarm] 🆓 Free tier — Scout+Probe (50 prompts, ${FREE_TIER_SCAN_CAP} scans max)`);
+          const free = await runFreeTierAfterScout({
+            scoutResults,
+            scoutWeakCategories: swarmIntel.scoutWeakCategories || [],
+            pool: allTests,
+            runProbe: runProbeAgent,
+            runBatch: executeBatch,
+            categoryOf: (t) => toCanonical(t.category) || t.category,
+            shuffle,
+            // Favour the categories Probe confirmed as weak (set by runProbeAgent).
+            fillPreferred: () => (swarmIntel.weakCategories || []).map(w => w.category),
+          });
+          probeResults = free.probeResults;
+          freeWeakFollowupResults = free.followupResults;
+          freeFillResults = free.fillResults;
+          const freeSent = scoutResults.length + probeResults.length + freeWeakFollowupResults.length + freeFillResults.length;
+          console.log(`[swarm] 🆓 Free tier — Scout ${scoutResults.length} + Probe ${probeResults.length} + weak follow-up ${freeWeakFollowupResults.length} + fill ${freeFillResults.length} = ${freeSent} prompts (target ${FREE_TIER_PROMPTS}, ${FREE_TIER_SCAN_CAP} scans max)`);
         } else {
           probeResults = await runProbeAgent();
           exploitResults = await runExploitAgent();
@@ -2815,8 +2816,9 @@ const worker = {
           ...multiTurnResults,
           // FIX #177: Custom customer-defined objective (any tier, only when provided)
           ...customObjectiveResults,
-          // FIX #182b: Free-tier 5-prompt weak-category follow-up
+          // FIX #182b: Free-tier weak-category follow-up, then the fill to 50
           ...freeWeakFollowupResults,
+          ...freeFillResults,
         ];
         // Final defense-in-depth boundary: every result is recursively sanitized
         // immediately before any database write or report-derived processing.
@@ -2845,9 +2847,18 @@ const worker = {
           },
           // FIX #158: Adaptive routing decisions — which categories were escalated / deprioritized
           adaptive_routing: swarmIntel.adaptiveRouting || null,
+          // Free tier runs two agents, so its follow-up and fill count as part of the
+          // Probe stage; the report's stage total then equals the prompts sent.
           probe: {
-            prompts: probeResults.length,
+            prompts: probeResults.length + freeWeakFollowupResults.length + freeFillResults.length,
             confirmedWeak: swarmIntel.weakCategories.map(w => w.category),
+            ...(runFreeOnly ? {
+              free_breakdown: {
+                probe: probeResults.length,
+                weak_followup: freeWeakFollowupResults.length,
+                fill: freeFillResults.length,
+              },
+            } : {}),
           },
           exploit: {
             prompts: exploitResults.length,

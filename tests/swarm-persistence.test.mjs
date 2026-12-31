@@ -23,7 +23,7 @@ const names = ['fetch','results','SB_URL','sbHeaders','report','targetId','targe
   'ctx','console','logEvent','toCanonical','qualifiesMemoryOutcome','isQualifiedMemory',
   'MEMORY_QUALIFICATION_VERSION','scoutResults','probeResults','exploitResults','exfilResults',
   'persistResults','escalationResults','poisonResults','socialResults','multiTurnResults',
-  'customObjectiveResults','swarmIntel','runPhaseD','runFreeOnly','customObjective',
+  'customObjectiveResults','freeWeakFollowupResults','freeFillResults','swarmIntel','runPhaseD','runFreeOnly','customObjective',
   'pipelineVersion','targetIsAI','targetTypeReason','jobLease','SCAN_JOB_HEADER'];
 const execute = new (Object.getPrototypeOf(async function(){}).constructor)(...names, completionPrelude(source) + seam);
 const REPORT = '20000000-0000-4000-8000-000000000001';
@@ -72,7 +72,7 @@ async function invoke(db, input = rows(), internalJob = true, token = db.job(JOB
     logEvent:async e=>events.push(e),toCanonical:x=>x,qualifiesMemoryOutcome,isQualifiedMemory,
     MEMORY_QUALIFICATION_VERSION,scoutResults:[],probeResults:[],exploitResults:[],exfilResults:[],
     persistResults:[],escalationResults:[],poisonResults:[],socialResults:[],multiTurnResults:[],
-    customObjectiveResults:[],swarmIntel:{scoutResults:{},weakCategories:[],confirmedExploits:{},exfilResults:{succeeded:0}},
+    customObjectiveResults:[],freeWeakFollowupResults:[],freeFillResults:[],swarmIntel:{scoutResults:{},weakCategories:[],confirmedExploits:{},exfilResults:{succeeded:0}},
     runPhaseD:false,runFreeOnly:true,customObjective:null,pipelineVersion:'synthetic',targetIsAI:true,targetTypeReason:'synthetic',
     jobLease,SCAN_JOB_HEADER };
   const response = await execute(...names.map(n=>values[n])); await Promise.all(waits);
