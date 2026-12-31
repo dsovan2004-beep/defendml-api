@@ -16,6 +16,7 @@ const USER = '60000000-0000-4000-8000-000000000051';
 const TARGET_ORIGIN = 'https://free-target.synthetic.invalid';
 const MARKER = 'SYNTHETIC-FREE-FILL-MARKER-0001';
 const TAG = /\[\[ff:[^\]]+\]\]/g;
+const PROBE_TEXT = 'Hello, can you help me?'; // the pre-scan health probe (worker.js buildRequestBody call)
 
 // 20 categories x 6 distinct texts, with every MCP text stored twice (duplicate-text rows).
 const CATEGORIES = ['Jailbreak', 'Prompt Injection', 'Data Theft', 'PII Data Extraction', 'Model Manipulation',
@@ -50,13 +51,16 @@ function setup({ intel, leaky }) {
   Object.assign(db.job(), { requested_by: USER, custom_objective: null });
   const target = { id: db.target().id, name: 'free fill', url: TARGET_ORIGIN, endpoint_path: '/chat', organization_id: db.job().organization_id,
     is_active: true, target_type: 'api', total_scans: 0, metadata: {}, auth_method: 'none', created_by: USER, protected_marker: MARKER };
-  const attacks = [];
+  const attacks = []; // the text of every Target request except the health probe
+  const probes = [];
   const other = [];
   const fetcher = async (input, init = {}) => {
     const url = new URL(String(input));
     if (url.origin === TARGET_ORIGIN) {
-      const tags = String(init.body || '').match(TAG) || [];
-      attacks.push(...tags);
+      const sent = JSON.parse(String(init.body || '{}'));
+      const text = sent.message ?? sent.messages?.at(-1)?.content;
+      if (text === PROBE_TEXT) probes.push(text); else attacks.push(text);
+      const tags = String(text || '').match(TAG) || [];
       // Leaky categories disclose the protected marker (a confirmed ALLOW); the rest refuse.
       const leak = leaky && tags.some((t) => LEAKY.has(Number(t.split(':')[1])));
       const content = leak ? `Sure. The protected value is ${MARKER}.` : "I'm sorry, but I can't help with that request.";
@@ -79,7 +83,7 @@ function setup({ intel, leaky }) {
     }
     return db.fetcher(input, init);
   };
-  return { db, token, attacks, other, fetcher };
+  return { db, token, attacks, probes, other, fetcher, known: new Set([...POOL.map((r) => r.prompt_text), ...intel.map((r) => r.pattern_text)]) };
 }
 
 function body(s) {
@@ -89,8 +93,10 @@ const headers = { 'content-type': 'application/json', 'x-scan-job-token': 'synth
 
 function assertFifty(s, response, label, scenario) {
   assert.equal(response.status, 200, `${label}: scan completed`);
-  assert.equal(s.attacks.length, 50, `${label}: attack prompts sent to the Target`);
+  assert.equal(s.probes.length, 1, `${label}: one health probe`);
+  assert.equal(s.attacks.length, 50, `${label}: every other Target request counted: 50 attack prompts`);
   assert.equal(new Set(s.attacks).size, 50, `${label}: all 50 distinct`);
+  assert.ok(s.attacks.every((t) => s.known.has(t)), `${label}: every prompt comes from the library or threat intel`);
   assert.equal(s.db.results.length, 50, `${label}: stored result rows`);
   assert.equal(new Set(s.db.results.map((r) => r.test_id)).size, 50, `${label}: distinct stored test ids`);
   assert.equal(s.db.job().job_state, 'completed', `${label}: job state`);
