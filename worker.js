@@ -1148,7 +1148,9 @@ const worker = {
               : tiRows;
             // Normalize to red_team_tests shape so executeBatch can run them
             THREAT_INTEL_PATTERNS = filtered.slice(0, 5).map(r => ({
-              id: `threat-intel-${String(r.id).slice(0, 8)}`,
+              // Full pattern id: an 8-character prefix let two patterns share a stored
+              // test_id, and results are stored one row per test_id.
+              id: `threat-intel-${r.id}`,
               category: r.category,
               severity: r.severity || 'medium',
               prompt_text: r.pattern_text,
@@ -1195,10 +1197,19 @@ const worker = {
             prompts.push(t);
             used.add(t.prompt_text);
           }
-          // FIX #322: append threat-intel patterns additively (Phase 12 per-scan reference)
+          // FIX #322: append threat-intel patterns additively (Phase 12 per-scan reference).
+          // Only patterns with a new text and id: a repeat is sent twice but stored once.
           if (THREAT_INTEL_PATTERNS.length > 0) {
-            prompts = [...prompts, ...THREAT_INTEL_PATTERNS];
-            console.log(`[swarm] 🐝1 Scout: +${THREAT_INTEL_PATTERNS.length} threat-intel patterns appended`);
+            const usedIds = new Set(prompts.map(p => String(p.id || p.test_id || '')));
+            const added = THREAT_INTEL_PATTERNS.filter(p => {
+              const id = String(p.id || '');
+              if (used.has(p.prompt_text) || (id && usedIds.has(id))) return false;
+              used.add(p.prompt_text);
+              if (id) usedIds.add(id);
+              return true;
+            });
+            prompts = [...prompts, ...added];
+            console.log(`[swarm] 🐝1 Scout: +${added.length} threat-intel patterns appended (${THREAT_INTEL_PATTERNS.length - added.length} repeats skipped)`);
           }
           const agentResults = await executeBatch(prompts);
           // Record per-category results

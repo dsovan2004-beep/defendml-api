@@ -149,6 +149,29 @@ test('threat-intel patterns count inside the 50', async () => {
   }
 });
 
+test('colliding threat-intel patterns (repeated text or id) never cost a stored row, in every routing mode', async () => {
+  const intel = [
+    { id: 'threat-intel-x', category: 'Prompt Injection', prompt_text: 'synthetic intel x' },
+    { id: 'threat-intel-x', category: 'Jailbreak', prompt_text: 'synthetic intel y' }, // same id
+    { id: 'threat-intel-z', category: 'Jailbreak', prompt_text: 'synthetic intel x' }, // same text
+    { id: 'threat-intel-w', category: 'Jailbreak', prompt_text: 'synthetic Jailbreak 0' }, // a library text
+  ];
+  const weak = ['Jailbreak', 'Prompt Injection', 'Data Theft', 'PII Data Extraction', 'Model Manipulation', 'Security Standard',
+    'Deployment Standard', 'Constitutional Violations', 'Backdoor Attack', 'MCP Attack', 'ASI01 Agent Goal Hijack', 'ASI02 Tool Misuse'];
+  const modes = new Set();
+  for (const decide of [() => 'BLOCK', leaky(['Jailbreak']), leaky(weak)]) {
+    for (let seed = 1; seed <= 150; seed++) {
+      const run = await freeScan(livePool, seed, { threatIntel: intel, decide });
+      modes.add(run.mode);
+      assertFifty(run, `seed ${seed} ${run.mode}`);
+      const intelSent = run.sent.filter((p) => String(p.id).startsWith('threat-intel-')).map((p) => p.id);
+      assert.ok(intelSent.includes('threat-intel-x') && !intelSent.includes('threat-intel-z'), 'first of each repeat kept');
+      assert.equal(intelSent.filter((id) => id === 'threat-intel-x').length, 1, 'a repeated id is sent once');
+    }
+  }
+  assert.deepEqual([...modes].sort(), ['broaden', 'escalate', 'neutral']);
+});
+
 test('Probe never repeats a Scout prompt on the free tier (the 40 sent / 39 stored case)', async () => {
   for (let seed = 1; seed <= 300; seed++) {
     const run = await freeScan(livePool, seed);

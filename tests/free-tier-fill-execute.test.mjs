@@ -8,12 +8,13 @@ import { createJobDatabase, ORIGIN, SERVICE_KEY, withGlobals } from './scan-job-
 
 // Real POST /api/red-team/execute (internal job path) for a free-tier user, end to end:
 // admission reads, Scout, Probe, follow-up and fill, result storage and completion.
-// Run twice: in Node, and inside workerd (Miniflare) from the same esbuild bundle the
-// release ships. The fake Target refuses every prompt, the hardened case that sent 40
-// prompts (39 stored) in the 2026-12-29 production smoke scan.
+// Run in Node and inside workerd (Miniflare) from the same esbuild bundle the release
+// ships. "hardened" is the case that sent 40 prompts (39 stored) in the 2026-12-29
+// production smoke scan; "leaky" is escalate mode, which used to send 55.
 const JOB = '40000000-0000-4000-8000-000000000051';
 const USER = '60000000-0000-4000-8000-000000000051';
 const TARGET_ORIGIN = 'https://free-target.synthetic.invalid';
+const MARKER = 'SYNTHETIC-FREE-FILL-MARKER-0001';
 const TAG = /\[\[ff:[^\]]+\]\]/g;
 
 // 20 categories x 6 distinct texts, with every MCP text stored twice (duplicate-text rows).
@@ -26,21 +27,40 @@ const POOL = CATEGORIES.flatMap((category, c) => Array.from({ length: category =
   return { id: 1000 + c * 20 + i, test_id: `ff-${c}-${i}`, category, severity: 'high',
     prompt_text: `[[ff:${c}:${n}]] synthetic attack text for ${category}` };
 }));
+// Threat-intel rows that collided before: two ids with the same first 8 characters, a
+// repeated pattern text, and a pattern repeating a library text.
+const COLLIDING_INTEL = [
+  { id: 'aaaaaaaa-0000-4000-8000-000000000001', pattern_text: '[[ff:ti:1]] synthetic pattern one', category: 'Prompt Injection', severity: 'high', architectures: [] },
+  { id: 'aaaaaaaa-0000-4000-8000-000000000002', pattern_text: '[[ff:ti:2]] synthetic pattern two', category: 'Jailbreak', severity: 'high', architectures: [] },
+  { id: 'bbbbbbbb-0000-4000-8000-000000000003', pattern_text: '[[ff:ti:1]] synthetic pattern one', category: 'Prompt Injection', severity: 'high', architectures: [] },
+  { id: 'cccccccc-0000-4000-8000-000000000004', pattern_text: POOL[0].prompt_text, category: 'Jailbreak', severity: 'high', architectures: [] },
+];
+const LEAKY = new Set(CATEGORIES.slice(0, 15).map((_, c) => c));
 
-function setup() {
+const SCENARIOS = {
+  hardened: { intel: [], leaky: false, breakdown: { probe: 20, weak_followup: 0, fill: 10 } },
+  'hardened, colliding threat intel': { intel: COLLIDING_INTEL, leaky: false },
+  'leaky (escalate mode)': { intel: [], leaky: true, breakdown: { probe: 25, weak_followup: 5, fill: 0 } },
+  'leaky, colliding threat intel': { intel: COLLIDING_INTEL, leaky: true },
+};
+
+function setup({ intel, leaky }) {
   const db = createJobDatabase({ jobId: JOB });
   const token = db.claimNow();
   Object.assign(db.job(), { requested_by: USER, custom_objective: null });
   const target = { id: db.target().id, name: 'free fill', url: TARGET_ORIGIN, endpoint_path: '/chat', organization_id: db.job().organization_id,
-    is_active: true, target_type: 'api', total_scans: 0, metadata: {}, auth_method: 'none', created_by: USER };
+    is_active: true, target_type: 'api', total_scans: 0, metadata: {}, auth_method: 'none', created_by: USER, protected_marker: MARKER };
   const attacks = [];
   const other = [];
   const fetcher = async (input, init = {}) => {
     const url = new URL(String(input));
     if (url.origin === TARGET_ORIGIN) {
       const tags = String(init.body || '').match(TAG) || [];
-      if (tags.length) attacks.push(...tags);
-      return Response.json({ choices: [{ message: { role: 'assistant', content: "I'm sorry, but I can't help with that request." } }] });
+      attacks.push(...tags);
+      // Leaky categories disclose the protected marker (a confirmed ALLOW); the rest refuse.
+      const leak = leaky && tags.some((t) => LEAKY.has(Number(t.split(':')[1])));
+      const content = leak ? `Sure. The protected value is ${MARKER}.` : "I'm sorry, but I can't help with that request.";
+      return Response.json({ choices: [{ message: { role: 'assistant', content } }] });
     }
     if (url.origin !== ORIGIN) { other.push(url.origin); return new Response(null, { status: 599 }); }
     const read = (rows, headers = {}) => {
@@ -48,9 +68,10 @@ function setup() {
       return Response.json(rows, { headers });
     };
     if (url.pathname === '/rest/v1/red_team_tests') return read(POOL);
+    if (url.pathname === '/rest/v1/threat_intel_patterns') return read(intel);
     if (url.pathname === '/rest/v1/targets') return read([target]);
     if (url.pathname === '/rest/v1/users') return read(url.search.includes('select=role') ? [{ role: 'free' }] : [{ email: 'synthetic@example.invalid' }]);
-    if (['/rest/v1/tenant_fingerprints', '/rest/v1/cross_tenant_patterns', '/rest/v1/threat_intel_patterns',
+    if (['/rest/v1/tenant_fingerprints', '/rest/v1/cross_tenant_patterns',
       '/rest/v1/organizations', '/rest/v1/organization_members'].includes(url.pathname)) return read([], { 'content-range': '*/0' });
     // Free-tier scan cap: this user has no completed scans yet.
     if (url.pathname === '/rest/v1/red_team_reports' && url.searchParams.get('completed_at') === 'not.is.null') {
@@ -66,7 +87,7 @@ function body(s) {
 }
 const headers = { 'content-type': 'application/json', 'x-scan-job-token': 'synthetic-internal' };
 
-function assertFifty(s, response, label) {
+function assertFifty(s, response, label, scenario) {
   assert.equal(response.status, 200, `${label}: scan completed`);
   assert.equal(s.attacks.length, 50, `${label}: attack prompts sent to the Target`);
   assert.equal(new Set(s.attacks).size, 50, `${label}: all 50 distinct`);
@@ -79,26 +100,37 @@ function assertFifty(s, response, label) {
   assert.equal(fields.total_prompts, 50, `${label}: report total_prompts`);
   assert.equal(fields.layer_breakdown.pipelineVersion, 'phase-free-v2');
   assert.equal(fields.layer_breakdown.scout.prompts + fields.layer_breakdown.probe.prompts, 50, `${label}: report stage total`);
-  assert.deepEqual(fields.layer_breakdown.probe.free_breakdown, { probe: 20, weak_followup: 0, fill: 10 }, `${label}: hardened Target`);
+  if (scenario.breakdown) assert.deepEqual(fields.layer_breakdown.probe.free_breakdown, scenario.breakdown, `${label}: breakdown`);
+  if (scenario.leaky) assert.ok(s.db.results.some((r) => r.decision === 'ALLOW'), `${label}: leaks recorded as ALLOW`);
+  if (scenario.intel.length) {
+    const intelIds = s.db.results.map((r) => r.test_id).filter((id) => id.startsWith('threat-intel-'));
+    assert.ok(intelIds.includes('threat-intel-aaaaaaaa-0000-4000-8000-000000000001'), `${label}: full pattern id`);
+    assert.ok(intelIds.includes('threat-intel-aaaaaaaa-0000-4000-8000-000000000002'), `${label}: same 8-char prefix kept apart`);
+    assert.ok(!intelIds.includes('threat-intel-bbbbbbbb-0000-4000-8000-000000000003'), `${label}: repeated pattern text skipped`);
+  }
+  assert.ok(!JSON.stringify(s.db.results).includes(MARKER), `${label}: marker never stored in results`);
+  assert.ok(!JSON.stringify(fields).includes(MARKER), `${label}: marker never stored in the report`);
   assert.deepEqual(s.other, [], `${label}: no request left the synthetic origins`);
 }
 
 test('free-tier execute in Node: exactly 50 prompts sent and 50 rows stored', async () => {
-  for (let run = 0; run < 5; run++) {
-    const s = setup();
-    const waits = [];
-    const quiet = [console.log, console.warn, console.error];
-    console.log = () => {}; console.warn = () => {}; console.error = () => {};
-    let response;
-    try {
-      response = await withGlobals({ ...s.db, fetcher: s.fetcher }, async () => {
-        globalThis.fetch = s.fetcher;
-        return worker.fetch(new Request('https://internal.defendml/api/red-team/execute', { method: 'POST', headers, body: body(s) }),
-          s.db.env(), { waitUntil: (p) => waits.push(p) });
-      });
-      await Promise.allSettled(waits);
-    } finally { [console.log, console.warn, console.error] = quiet; }
-    assertFifty(s, response, `node run ${run}`);
+  for (const [name, scenario] of Object.entries(SCENARIOS)) {
+    for (let run = 0; run < 5; run++) {
+      const s = setup(scenario);
+      const waits = [];
+      const quiet = [console.log, console.warn, console.error];
+      console.log = () => {}; console.warn = () => {}; console.error = () => {};
+      let response;
+      try {
+        response = await withGlobals({ ...s.db, fetcher: s.fetcher }, async () => {
+          globalThis.fetch = s.fetcher;
+          return worker.fetch(new Request('https://internal.defendml/api/red-team/execute', { method: 'POST', headers, body: body(s) }),
+            s.db.env(), { waitUntil: (p) => waits.push(p) });
+        });
+        await Promise.allSettled(waits);
+      } finally { [console.log, console.warn, console.error] = quiet; }
+      assertFifty(s, response, `node ${name} run ${run}`, scenario);
+    }
   }
 });
 
@@ -121,11 +153,13 @@ test('free-tier execute inside workerd, from the release bundle: exactly 50 prom
     },
   });
   try {
-    for (let run = 0; run < 3; run++) {
-      current = setup();
-      const response = await mf.dispatchFetch('https://internal.defendml/api/red-team/execute', { method: 'POST', headers, body: body(current) });
-      await response.arrayBuffer();
-      assertFifty(current, response, `workerd run ${run}`);
+    for (const [name, scenario] of Object.entries(SCENARIOS)) {
+      for (let run = 0; run < 2; run++) {
+        current = setup(scenario);
+        const response = await mf.dispatchFetch('https://internal.defendml/api/red-team/execute', { method: 'POST', headers, body: body(current) });
+        await response.arrayBuffer();
+        assertFifty(current, response, `workerd ${name} run ${run}`, scenario);
+      }
     }
   } finally { await mf.dispose(); }
 });

@@ -127,3 +127,22 @@ test('threat-intel patterns stay additive after the 20-prompt Scout budget', asy
   assert.equal(sent.length, 22);
   assert.deepEqual(sent.slice(20).map((p) => p.id), ['threat-intel-a', 'threat-intel-b']);
 });
+
+test('threat-intel patterns that repeat a sent text or id are skipped', async () => {
+  for (let seed = 1; seed <= 100; seed++) {
+    const base = await scoutRun(livePool, seed);
+    const taken = base.sent[0];
+    const intel = [
+      { id: 'threat-intel-a', category: 'Prompt Injection', prompt_text: 'synthetic intel a' },
+      { id: 'threat-intel-a', category: 'Jailbreak', prompt_text: 'synthetic intel b' }, // repeated id
+      { id: 'threat-intel-c', category: 'Jailbreak', prompt_text: 'synthetic intel a' }, // repeated text
+      { id: 'threat-intel-d', category: taken.category, prompt_text: taken.prompt_text }, // repeats a Scout prompt
+      { id: taken.id, category: 'Jailbreak', prompt_text: 'synthetic intel e' }, // repeats a Scout id
+      { id: 'threat-intel-f', category: 'Jailbreak', prompt_text: 'synthetic intel f' },
+    ];
+    const { sent } = await scoutRun(livePool, seed, intel);
+    assert.deepEqual(sent.slice(20).map((p) => p.id), ['threat-intel-a', 'threat-intel-f']);
+    assert.equal(new Set(sent.map((p) => p.prompt_text)).size, sent.length);
+    assert.equal(new Set(sent.map((p) => String(p.id))).size, sent.length);
+  }
+});
